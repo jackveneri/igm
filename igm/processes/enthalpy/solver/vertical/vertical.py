@@ -3,6 +3,8 @@
 # Copyright (C) 2021-2025 IGM authors
 # Published under the GNU GPL (Version 3), check at the LICENSE file
 
+from typing import Optional
+
 import tensorflow as tf
 from omegaconf import DictConfig
 
@@ -25,6 +27,7 @@ def update_vertical(
     E_s: tf.Tensor,
     ocean: tf.Tensor,
     E_shelf: tf.Tensor,
+    K_scale: Optional[tf.Tensor] = None,
 ) -> None:
     """
     Update enthalpy field for vertical advection-diffusion over a time step.
@@ -40,6 +43,9 @@ def update_vertical(
         E_s: Surface enthalpy boundary condition (J kg^-1).
         ocean: Columns in contact with the ocean (floating ice, ice-free ocean).
         E_shelf: Dirichlet value of their basal enthalpy (J kg^-1).
+        K_scale: Optional factor on the diffusivity at layer interfaces
+            (nz-1, ny, nx), e.g. (1 + |S|^2) from the layer-slope correction
+            of the horizontal diffusion.
 
     Updates state.E (J kg^-1) and state.basal_melt_rate (m ice yr^-1).
     """
@@ -75,6 +81,8 @@ def update_vertical(
 
     # Thermal diffusivity
     K = compute_diffusivity(state.E, E_pmp, k_ice, rho_ice, c_ice, K_ratio)
+    if K_scale is not None:
+        K = K * K_scale
 
     # Source term
     f = strain_heat / rho_ice

@@ -1,0 +1,41 @@
+# @package _global_
+
+hydra:
+  run:
+    dir: outputs
+
+defaults:
+  - /user/conf/inputs@inputs: init_state
+  - override /inputs:
+    - init_state
+  - override /processes:
+    - iceflow
+    - enthalpy
+    - subglacial_hydrology
+    - time
+  - override /outputs:
+    - write_ncdf
+
+core:
+  check_module_needs: True  # validate `needs` from the module metadata at startup
+
+processes:
+  subglacial_hydrology:
+    mode: till_storage  # built-in enthalpy needs h_water_till
+  time:
+    start: 0.0
+    end: 20.0
+    save: 10.0
+    step_max: 5.0
+  enthalpy:
+    numerics:
+      Nz: 11
+    solver:
+      horizontal_diffusion:
+        enabled: True
+        max_substeps: 20
+
+outputs:
+  write_ncdf:
+    output_file: results.nc
+    vars_to_save: [thk, E, T, omega]

@@ -1,0 +1,71 @@
+#!/usr/bin/env python3
+
+# Copyright (C) 2021-2025 IGM authors
+# Published under the GNU GPL (Version 3), check at the LICENSE file
+
+"""
+End-to-end run of the enthalpy horizontal diffusion through `igm_run`.
+
+Runs a short coupled simulation (iceflow + enthalpy + hydrology) on a
+synthetic tilted glacier with `processes.enthalpy.solver.horizontal_diffusion`
+enabled and disabled, and checks that the option is picked up, stays finite
+and physical, and changes the enthalpy field.
+
+`igm_run` runs in a subprocess so it gets a fresh TensorFlow runtime: once
+another test has initialised TF on a GPU, `core.hardware.visible_gpus=[]`
+can no longer hide it (and TF-Metal fails in the iceflow optimizer).
+"""
+
+import os
+import subprocess
+import sys
+
+import numpy as np
+import pytest
+from netCDF4 import Dataset
+from omegaconf import OmegaConf
+
+pytestmark = pytest.mark.slow
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+
+
+def _run(run_dir, enabled: bool) -> dict:
+    cmd = [
+        sys.executable,
+        "-c",
+        "import sys; from igm.igm_run import main; sys.argv[0] = 'igm_run'; main()",
+        "+experiment=params",
+        "core.hardware.visible_gpus=[]",
+        "processes.iceflow.unified.nbit_init=50",
+        f"processes.enthalpy.solver.horizontal_diffusion.enabled={enabled}",
+        f"hydra.run.dir={run_dir}",
+    ]
+    proc = subprocess.run(cmd, cwd=HERE, capture_output=True, text=True, timeout=900)
+    assert proc.returncode == 0, proc.stdout[-3000:] + proc.stderr[-3000:]
+
+    cfg = OmegaConf.load(run_dir / ".hydra" / "config.yaml")
+    with Dataset(run_dir / "results.nc") as nc:
+        out = {v: np.asarray(nc.variables[v][:]) for v in ("E", "T", "thk")}
+    out["cfg"] = cfg
+    return out
+
+
+def test_igm_run_with_horizontal_diffusion(tmp_path) -> None:
+    on = _run(tmp_path / "on", enabled=True)
+    off = _run(tmp_path / "off", enabled=False)
+
+    cfg_hd = on["cfg"].processes.enthalpy.solver.horizontal_diffusion
+    assert cfg_hd.enabled is True
+    assert cfg_hd.slope_correction is True
+    assert cfg_hd.max_substeps == 20
+
+    # Finite and physical temperatures in the ice
+    assert np.isfinite(on["E"]).all() and np.isfinite(on["T"]).all()
+    ice = on["thk"][-1] > 1.0
+    T_ice = on["T"][-1][:, ice]
+    assert T_ice.min() > 240.0 and T_ice.max() <= 273.2
+
+    # Horizontal diffusion changes the enthalpy field
+    dE = np.abs(on["E"][-1] - off["E"][-1])[:, ice]
+    assert dE.max() > 1.0  # J kg^-1

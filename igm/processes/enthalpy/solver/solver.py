@@ -8,7 +8,7 @@ from omegaconf import DictConfig
 
 from igm.common import State
 
-from .horizontal import update_horizontal
+from .horizontal import update_horizontal, update_horizontal_diffusion
 from .vertical import update_vertical
 from .drainage import update_drainage
 
@@ -27,7 +27,8 @@ def update_enthalpy(
     Update the enthalpy field over a time step.
 
     Performs the complete enthalpy evolution including horizontal advection
-    (explicit), vertical advection-diffusion (implicit), and water drainage.
+    (explicit), optional horizontal diffusion (explicit, sub-cycled),
+    vertical advection-diffusion (implicit), and water drainage.
 
     Args:
         strain_heat: Volumetric strain heating rate (W m^-3).
@@ -43,8 +44,14 @@ def update_enthalpy(
     # Horizontal advection (explicit)
     update_horizontal(cfg, state)
 
+    # Horizontal diffusion (explicit, optional); returns the (1 + |S|^2)
+    # factor on the vertical diffusivity from the layer-slope correction
+    K_scale = update_horizontal_diffusion(cfg, state, E_pmp)
+
     # Vertical advection-diffusion (implicit)
-    update_vertical(cfg, state, strain_heat, friction_heat, E_pmp, E_s, ocean, E_shelf)
+    update_vertical(
+        cfg, state, strain_heat, friction_heat, E_pmp, E_s, ocean, E_shelf, K_scale
+    )
 
     # Drainage
     update_drainage(cfg, state, E_pmp)

@@ -1,1 +1,1 @@
-from .horizontal import update_horizontal
+from .horizontal import update_horizontal, update_horizontal_diffusion

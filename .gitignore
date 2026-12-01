@@ -19,3 +19,5 @@ multirun/
 .idea/
 CLAUDE.md
 .claude
+tests/**/*.png
+tests/**/*.csv

@@ -6,6 +6,10 @@ enthalpy:
     allow_basal_refreezing: True
     correct_w_for_melt: True
     override_basal_at_pmp: False
+    horizontal_diffusion:
+      enabled: False
+      slope_correction: True
+      max_substeps: 50
   thermal:
     T_min: 243.15
     T_pmp_ref: 273.15
