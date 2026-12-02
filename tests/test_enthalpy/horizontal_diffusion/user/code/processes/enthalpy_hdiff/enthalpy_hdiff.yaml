@@ -1,0 +1,7 @@
+description: Horizontal enthalpy diffusion in terrain-following coordinates, added to the built-in enthalpy solver
+category: cryosphere
+type: experimental #  `core`, `community`, `experimental`, or `deprecated`
+authors: [Giacomo Veneri]
+needs: [thk, E]
+updates: [E]
+diagnostics: []

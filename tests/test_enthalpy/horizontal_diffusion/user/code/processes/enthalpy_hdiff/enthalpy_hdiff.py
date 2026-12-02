@@ -4,30 +4,192 @@
 # Published under the GNU GPL (Version 3), check at the LICENSE file
 
 """
-Horizontal enthalpy diffusion in terrain-following coordinates.
+User module `enthalpy_hdiff`: horizontal diffusion for the built-in `enthalpy`.
 
-Aschwanden et al. (2012) neglect horizontal diffusion. Here the full 3D
-diffusion operator div(K grad E), written in Cartesian (x, y, z), is
-transformed to the terrain-following coordinate zeta = (z - b) / H.
-With S = grad_zeta(z_k) the slope of the coordinate surface z_k = b + zeta_k H
-and grad = grad at constant zeta, the conservative form reads
+Aschwanden et al. (2012), and the built-in `enthalpy` process, neglect
+horizontal diffusion. This add-on supplies it. Here the full 3D diffusion
+operator div(K grad E), written in Cartesian (x, y, z), is transformed to the
+terrain-following coordinate zeta = (z - b) / H. With S = grad_zeta(z_k) the
+slope of the coordinate surface z_k = b + zeta_k H and grad = grad at
+constant zeta, the conservative form reads
 
     div(K grad E) = (1/H) div(H K (grad E - S dE/dz))       (A) horizontal
                   - d/dz(K S . grad E)                      (B) mixed vertical
                   + d/dz(K (1 + |S|^2) dE/dz)               (C) vertical
 
-Terms (A) and (B) are integrated explicitly here (sub-cycled if needed);
-term (C) is the existing implicit vertical diffusion with the diffusivity
+Terms (A) and (B) are integrated explicitly (sub-cycled for stability);
+term (C) is the built-in implicit vertical diffusion with the diffusivity
 scaled by (1 + |S|^2) (see `compute_vertical_diffusivity_factor`).
 
 Fluxes through faces shared with ice-free cells are zero, so the scheme
 conserves the column-integrated enthalpy sum_ij H_ij E_kij of the ice on
 every layer for term (A).
+
+How it plugs in
+---------------
+The built-in solver has no hook for this, so the module follows the
+"Overriding a module" pattern of the IGM user-module docs
+(https://igm-model.org/latest/modules/user_modules/): `initialize` replaces
+two functions *where they are called* inside the built-in enthalpy solver,
+
+* `update_vertical` in `igm.processes.enthalpy.solver.solver`: runs (A)+(B)
+  between horizontal advection and the implicit vertical solve, then the
+  built-in vertical solve;
+* `compute_diffusivity` in `igm.processes.enthalpy.solver.vertical.vertical`:
+  multiplies the vertical diffusivity by (1 + |S|^2) for term (C), during
+  that vertical solve only.
+
+`update` has nothing left to do, so the module's place in the process list
+does not matter. `finalize` restores the built-in functions.
+
+Usage, in the experiment's params.yaml:
+
+    defaults:
+      - /user/conf/processes@processes: enthalpy_hdiff
+      - override /processes:
+        - iceflow
+        - enthalpy
+        - enthalpy_hdiff
+        - ...
+
+Parameters: `processes.enthalpy_hdiff.slope_correction`, `max_substeps`
+(see `user/conf/processes/enthalpy_hdiff.yaml`).
 """
 
-from typing import Tuple
+import importlib
+import warnings
+from typing import Optional, Tuple
 
 import tensorflow as tf
+from omegaconf import DictConfig
+
+SPY = 31556926.0  # seconds per year, as in the built-in enthalpy solver
+
+# Modules where the hooked functions are *called* (the docs' warning on
+# overrides). Loaded by path: the packages re-export names that would
+# shadow these submodules as attributes.
+_SOLVER = "igm.processes.enthalpy.solver.solver"
+_VERTICAL = "igm.processes.enthalpy.solver.vertical.vertical"
+
+_builtin = {}  # original functions, saved by `initialize`
+_K_scale: Optional[tf.Tensor] = None  # set only during the vertical solve
+
+# ---------------------------------------------------------------------------
+# IGM module interface
+# ---------------------------------------------------------------------------
+
+
+def initialize(cfg: DictConfig, state) -> None:
+    """Hook the horizontal diffusion into the built-in enthalpy solver."""
+    if "enthalpy" not in cfg.processes:
+        raise ValueError(
+            "enthalpy_hdiff adds horizontal diffusion to the `enthalpy` process; "
+            "list `enthalpy` in the processes too."
+        )
+    solver = importlib.import_module(_SOLVER)
+    vertical = importlib.import_module(_VERTICAL)
+    if not _builtin:
+        _builtin["update_vertical"] = solver.update_vertical
+        _builtin["compute_diffusivity"] = vertical.compute_diffusivity
+    solver.update_vertical = _update_vertical
+    vertical.compute_diffusivity = _compute_diffusivity
+
+
+def update(cfg: DictConfig, state) -> None:
+    """Nothing to do: the work runs inside the `enthalpy` update (see hooks)."""
+    pass
+
+
+def finalize(cfg: DictConfig, state) -> None:
+    """Restore the built-in enthalpy solver functions."""
+    if _builtin:
+        importlib.import_module(_SOLVER).update_vertical = _builtin["update_vertical"]
+        importlib.import_module(_VERTICAL).compute_diffusivity = _builtin[
+            "compute_diffusivity"
+        ]
+
+
+# ---------------------------------------------------------------------------
+# Hooks into the built-in enthalpy solver
+# ---------------------------------------------------------------------------
+
+
+def _update_vertical(
+    cfg, state, strain_heat, friction_heat, E_pmp, E_s, ocean, E_shelf
+) -> None:
+    """Horizontal diffusion, then the built-in vertical solve with (1 + |S|^2)."""
+    global _K_scale
+    _K_scale = update_horizontal_diffusion(cfg, state, E_pmp)
+    try:
+        _builtin["update_vertical"](
+            cfg, state, strain_heat, friction_heat, E_pmp, E_s, ocean, E_shelf
+        )
+    finally:
+        _K_scale = None
+
+
+def _compute_diffusivity(*args, **kwargs) -> tf.Tensor:
+    """Built-in vertical diffusivity, scaled by (1 + |S|^2) if set."""
+    K = _builtin["compute_diffusivity"](*args, **kwargs)
+    return K if _K_scale is None else K * _K_scale
+
+
+def update_horizontal_diffusion(
+    cfg: DictConfig, state, E_pmp: tf.Tensor
+) -> Optional[tf.Tensor]:
+    """
+    Update enthalpy field for horizontal diffusion over a time step.
+
+    Integrates terms (A) and (B) explicitly, with as many sub-steps as
+    needed for stability.
+
+    Updates state.E (J kg^-1).
+
+    Returns:
+        Factor (1 + |S|^2) for the implicit vertical diffusivity on layer
+        interfaces (nz-1, ny, nx), or None if no slope correction applies.
+    """
+    cfg_hd = cfg.processes.enthalpy_hdiff
+    cfg_thermal = cfg.processes.enthalpy.thermal
+    cfg_physics = cfg.processes.iceflow.physics
+    kappa = cfg_thermal.k_ice / (cfg_physics.ice_density * cfg_thermal.c_ice)
+    K_ratio = cfg_thermal.K_ratio
+    thr = cfg_physics.thr_ice_thk
+    slope_correction = bool(cfg_hd.slope_correction)
+
+    usurf = state.usurf if hasattr(state, "usurf") else state.topg + state.thk
+    zeta = state.iceflow.discr_v.enthalpy.zeta
+    dx = state.dx
+    z, Sx_f, Sy_f, Sx, Sy, ice = compute_layer_geometry(
+        zeta, state.thk, usurf, dx, thr
+    )
+
+    dt_s = float(state.dt) * SPY
+    n_sub, r = stable_substeps(state.E, E_pmp, ice, float(dx), dt_s, kappa, K_ratio)
+    if n_sub > cfg_hd.max_substeps:
+        warnings.warn(
+            f"Horizontal enthalpy diffusion: diffusion number {r:.2f} would need "
+            f"{n_sub} sub-steps; capped at {cfg_hd.max_substeps}, which may be "
+            "unstable. Reduce the time step or increase max_substeps."
+        )
+        n_sub = int(cfg_hd.max_substeps)
+
+    dt_sub = tf.constant(dt_s / n_sub, dtype=state.E.dtype)
+    for _ in range(n_sub):
+        state.E = state.E + dt_sub * compute_horizontal_diffusion(
+            state.E, E_pmp, z, state.thk, Sx_f, Sy_f, Sx, Sy, ice,
+            dx, kappa, K_ratio, thr, slope_correction, dt_sub,
+        )
+
+    if not slope_correction:
+        return None
+    ice_f = tf.cast(ice, Sx.dtype)[None, ...]
+    return compute_vertical_diffusivity_factor(Sx * ice_f, Sy * ice_f)
+
+
+# ---------------------------------------------------------------------------
+# Kernels
+# ---------------------------------------------------------------------------
 
 
 def _ice_faces(ice: tf.Tensor, dtype: tf.DType) -> Tuple[tf.Tensor, tf.Tensor]:

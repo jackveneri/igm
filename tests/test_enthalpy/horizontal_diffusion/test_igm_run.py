@@ -4,12 +4,13 @@
 # Published under the GNU GPL (Version 3), check at the LICENSE file
 
 """
-End-to-end run of the enthalpy horizontal diffusion through `igm_run`.
+End-to-end run of the `enthalpy_hdiff` user module through `igm_run`.
 
 Runs a short coupled simulation (iceflow + enthalpy + hydrology) on a
-synthetic tilted glacier with `processes.enthalpy.solver.horizontal_diffusion`
-enabled and disabled, and checks that the option is picked up, stays finite
-and physical, and changes the enthalpy field.
+synthetic tilted glacier with the user module listed, and once more with it
+removed from the config (`~processes.enthalpy_hdiff`), and checks that it is
+loaded from `user/code/processes`, stays finite and physical, and changes
+the enthalpy field.
 
 `igm_run` runs in a subprocess so it gets a fresh TensorFlow runtime: once
 another test has initialised TF on a GPU, `core.hardware.visible_gpus=[]`
@@ -38,9 +39,8 @@ def _run(run_dir, enabled: bool) -> dict:
         "+experiment=params",
         "core.hardware.visible_gpus=[]",
         "processes.iceflow.unified.nbit_init=50",
-        f"processes.enthalpy.solver.horizontal_diffusion.enabled={enabled}",
         f"hydra.run.dir={run_dir}",
-    ]
+    ] + ([] if enabled else ["~processes.enthalpy_hdiff"])
     proc = subprocess.run(cmd, cwd=HERE, capture_output=True, text=True, timeout=900)
     assert proc.returncode == 0, proc.stdout[-3000:] + proc.stderr[-3000:]
 
@@ -55,10 +55,10 @@ def test_igm_run_with_horizontal_diffusion(tmp_path) -> None:
     on = _run(tmp_path / "on", enabled=True)
     off = _run(tmp_path / "off", enabled=False)
 
-    cfg_hd = on["cfg"].processes.enthalpy.solver.horizontal_diffusion
-    assert cfg_hd.enabled is True
+    cfg_hd = on["cfg"].processes.enthalpy_hdiff
     assert cfg_hd.slope_correction is True
     assert cfg_hd.max_substeps == 20
+    assert "enthalpy_hdiff" not in off["cfg"].processes
 
     # Finite and physical temperatures in the ice
     assert np.isfinite(on["E"]).all() and np.isfinite(on["T"]).all()

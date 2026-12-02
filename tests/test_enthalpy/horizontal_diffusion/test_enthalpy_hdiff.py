@@ -3,8 +3,11 @@
 # Copyright (C) 2021-2025 IGM authors
 # Published under the GNU GPL (Version 3), check at the LICENSE file
 
-"""Unit tests for the horizontal enthalpy diffusion (terrain-following)."""
+"""Unit tests for the `enthalpy_hdiff` user module (terrain-following)."""
 
+import importlib
+import importlib.util
+import os
 from types import SimpleNamespace
 
 import numpy as np
@@ -12,12 +15,19 @@ import pytest
 import tensorflow as tf
 from omegaconf import OmegaConf
 
-from igm.processes.enthalpy.solver.horizontal import update_horizontal_diffusion
-from igm.processes.enthalpy.solver.horizontal.diffusion import (
-    compute_horizontal_diffusion,
-    compute_layer_geometry,
-    compute_vertical_diffusivity_factor,
+# User modules are not part of the igm package: load it by path, as igm_run does
+_PATH = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)),
+    "user", "code", "processes", "enthalpy_hdiff", "enthalpy_hdiff.py",
 )
+_spec = importlib.util.spec_from_file_location("enthalpy_hdiff", _PATH)
+hdiff = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(hdiff)
+
+compute_horizontal_diffusion = hdiff.compute_horizontal_diffusion
+compute_layer_geometry = hdiff.compute_layer_geometry
+compute_vertical_diffusivity_factor = hdiff.compute_vertical_diffusivity_factor
+update_horizontal_diffusion = hdiff.update_horizontal_diffusion
 
 dtype = tf.float32
 KAPPA = 2.1 / (910.0 * 2009.0)  # m^2 s^-1
@@ -128,26 +138,24 @@ def test_slope_terms_on_tilted_slab() -> None:
     )
 
 
-def test_update_disabled_is_noop_and_enabled_substeps() -> None:
-    """The process hook is inert by default and sub-cycles when enabled."""
-    nz, n, dx = 5, 20, 10.0
-    cfg = OmegaConf.create(
+def _cfg():
+    return OmegaConf.create(
         {
             "processes": {
+                "enthalpy_hdiff": {"slope_correction": True, "max_substeps": 50},
                 "enthalpy": {
-                    "solver": {
-                        "horizontal_diffusion": {
-                            "enabled": False,
-                            "slope_correction": True,
-                            "max_substeps": 50,
-                        }
-                    },
                     "thermal": {"k_ice": 2.1, "c_ice": 2009.0, "K_ratio": 0.1},
                 },
                 "iceflow": {"physics": {"ice_density": 910.0, "thr_ice_thk": THR}},
             }
         }
     )
+
+
+def test_update_horizontal_diffusion_substeps() -> None:
+    """One time step sub-cycles stably and returns the vertical factor."""
+    nz, n, dx = 5, 20, 10.0
+    cfg = _cfg()
     rng = np.random.default_rng(1)
     E0 = tf.constant(E_COLD + 1e4 * rng.random((nz, n, n)), dtype)
     thk = tf.constant(np.full((n, n), 300.0), dtype)
@@ -165,10 +173,6 @@ def test_update_disabled_is_noop_and_enabled_substeps() -> None:
     )
     E_pmp = tf.fill((nz, n, n), 1.0e9)
 
-    assert update_horizontal_diffusion(cfg, state, E_pmp) is None
-    np.testing.assert_array_equal(state.E.numpy(), E0.numpy())
-
-    cfg.processes.enthalpy.solver.horizontal_diffusion.enabled = True
     K_scale = update_horizontal_diffusion(cfg, state, E_pmp)
     E1 = state.E.numpy()
     assert np.isfinite(E1).all()
@@ -178,6 +182,48 @@ def test_update_disabled_is_noop_and_enabled_substeps() -> None:
     np.testing.assert_allclose(K_scale.numpy(), 1.0)
 
     # Without slope correction there is no vertical factor
-    cfg.processes.enthalpy.solver.horizontal_diffusion.slope_correction = False
+    cfg.processes.enthalpy_hdiff.slope_correction = False
     assert update_horizontal_diffusion(cfg, state, E_pmp) is None
+
+
+def test_hooks_install_scale_and_restore(monkeypatch) -> None:
+    """initialize hooks the built-in solver where it calls, finalize restores it."""
+    solver = importlib.import_module(hdiff._SOLVER)
+    vertical = importlib.import_module(hdiff._VERTICAL)
+    orig_update, orig_diff = solver.update_vertical, vertical.compute_diffusivity
+
+    with pytest.raises(ValueError):
+        hdiff.initialize(OmegaConf.create({"processes": {"iceflow": {}}}), None)
+
+    cfg = _cfg()
+    hdiff.initialize(cfg, None)
+    try:
+        assert solver.update_vertical is hdiff._update_vertical
+        assert vertical.compute_diffusivity is hdiff._compute_diffusivity
+
+        # The wrapped vertical solve sees the scaled diffusivity, and only it
+        factor = tf.fill((3, 2, 2), 1.5)
+        calls = []
+        monkeypatch.setattr(
+            hdiff, "update_horizontal_diffusion", lambda c, s, E_pmp: factor
+        )
+
+        def fake_vertical(cfg, state, *args):
+            calls.append(vertical.compute_diffusivity(
+                tf.zeros((4, 2, 2)), tf.ones((4, 2, 2)), 2.1, 910.0, 2009.0, 0.1
+            ))
+
+        monkeypatch.setitem(hdiff._builtin, "update_vertical", fake_vertical)
+        hdiff._update_vertical(cfg, None, *([None] * 6))
+        K_plain = orig_diff(
+            tf.zeros((4, 2, 2)), tf.ones((4, 2, 2)), 2.1, 910.0, 2009.0, 0.1
+        )
+        np.testing.assert_allclose(calls[0].numpy(), 1.5 * K_plain.numpy())
+        assert hdiff._K_scale is None
+    finally:
+        monkeypatch.undo()
+        hdiff.finalize(cfg, None)
+
+    assert solver.update_vertical is orig_update
+    assert vertical.compute_diffusivity is orig_diff
 

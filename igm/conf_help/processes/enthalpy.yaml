@@ -20,19 +20,6 @@ solver:
     Type: boolean
     Description: "Force basal enthalpy to be at pressure-melting point."
     Units: dimless
-  horizontal_diffusion:
-    enabled:
-      Type: boolean
-      Description: "Include horizontal enthalpy diffusion, integrated explicitly in terrain-following coordinates and sub-cycled for stability (neglected by default, as in Aschwanden et al., 2012)."
-      Units: dimless
-    slope_correction:
-      Type: boolean
-      Description: "Include the layer-slope terms of the coordinate transformation, so that diffusion is Cartesian rather than along the sloping layers; also scales the vertical diffusivity by (1 + |S|^2)."
-      Units: dimless
-    max_substeps:
-      Type: integer
-      Description: "Maximum number of explicit sub-steps per time step; a warning is issued if stability would require more."
-      Units: dimless
 thermal:
   T_min:
     Type: float

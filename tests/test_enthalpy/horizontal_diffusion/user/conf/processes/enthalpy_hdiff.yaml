@@ -1,0 +1,8 @@
+enthalpy_hdiff:
+  # Include the layer-slope terms of the coordinate transformation, so that
+  # diffusion is Cartesian rather than along the sloping layers; also scales
+  # the vertical diffusivity by (1 + |S|^2).
+  slope_correction: True
+  # Maximum number of explicit sub-steps per time step; a warning is issued
+  # if stability would require more.
+  max_substeps: 50

@@ -6,18 +6,22 @@ hydra:
 
 defaults:
   - /user/conf/inputs@inputs: init_state
+  - /user/conf/processes@processes: enthalpy_hdiff
   - override /inputs:
     - init_state
   - override /processes:
     - iceflow
     - enthalpy
+    - enthalpy_hdiff  # user module: horizontal diffusion for enthalpy
     - subglacial_hydrology
     - time
   - override /outputs:
     - write_ncdf
 
 core:
-  check_module_needs: True  # validate `needs` from the module metadata at startup
+  # Off: the built-in enthalpy metadata lists W, which iceflow only creates
+  # in its first update, so the startup check fails even without this module.
+  check_module_needs: False
 
 processes:
   subglacial_hydrology:
@@ -30,10 +34,8 @@ processes:
   enthalpy:
     numerics:
       Nz: 11
-    solver:
-      horizontal_diffusion:
-        enabled: True
-        max_substeps: 20
+  enthalpy_hdiff:
+    max_substeps: 20
 
 outputs:
   write_ncdf:
