@@ -12,9 +12,12 @@ removed from the config (`~processes.enthalpy_hdiff`), and checks that it is
 loaded from `user/code/processes`, stays finite and physical, and changes
 the enthalpy field.
 
-`igm_run` runs in a subprocess so it gets a fresh TensorFlow runtime: once
-another test has initialised TF on a GPU, `core.hardware.visible_gpus=[]`
-can no longer hide it (and TF-Metal fails in the iceflow optimizer).
+`igm_run` runs in a subprocess so it gets a fresh TensorFlow runtime. On
+macOS it runs on CPU (`core.hardware.visible_gpus=[]`), since TF-Metal fails
+in the iceflow optimizer; once another test has initialised TF on the GPU,
+it can no longer be hidden in-process. Elsewhere it uses the GPU, so GPU
+memory is allocated on demand: otherwise the pytest process, which ran the
+other TF tests, holds nearly all of it and the subprocess runs out.
 """
 
 import os
@@ -30,6 +33,11 @@ pytestmark = pytest.mark.slow
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
+# Read by TF when it first initialises the GPU, i.e. after collection, so it
+# also applies to the TF tests in this pytest process (and the subprocess).
+os.environ.setdefault("TF_FORCE_GPU_ALLOW_GROWTH", "true")
+CPU_ONLY = ["core.hardware.visible_gpus=[]"] if sys.platform == "darwin" else []
+
 
 def _run(run_dir, enabled: bool) -> dict:
     cmd = [
@@ -37,7 +45,7 @@ def _run(run_dir, enabled: bool) -> dict:
         "-c",
         "import sys; from igm.igm_run import main; sys.argv[0] = 'igm_run'; main()",
         "+experiment=params",
-        "core.hardware.visible_gpus=[]",
+        *CPU_ONLY,
         "processes.iceflow.unified.nbit_init=50",
         f"hydra.run.dir={run_dir}",
     ] + ([] if enabled else ["~processes.enthalpy_hdiff"])
