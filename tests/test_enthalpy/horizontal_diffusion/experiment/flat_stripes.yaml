@@ -1,0 +1,48 @@
+# @package _global_
+
+# Flat slab, constant air temperature, zero geothermal heat flux, and an
+# initial temperature in bands along x (see user/code/inputs/flat_stripes.py).
+# Without horizontal diffusion the bands stay (only the surface layer
+# relaxes to the air temperature); with it they smooth out.
+
+hydra:
+  run:
+    dir: outputs
+
+defaults:
+  - /user/conf/inputs@inputs: flat_stripes
+  - /user/conf/processes@processes: enthalpy_hdiff
+  - override /inputs:
+    - flat_stripes
+  - override /processes:
+    - iceflow
+    - enthalpy
+    - enthalpy_hdiff  # user module: horizontal diffusion for enthalpy
+    - subglacial_hydrology
+    - time
+  - override /outputs:
+    - write_ncdf
+
+core:
+  # Off: the built-in enthalpy metadata lists W, which iceflow only creates
+  # in its first update, so the startup check fails even without this module.
+  check_module_needs: False
+
+processes:
+  subglacial_hydrology:
+    mode: till_storage  # built-in enthalpy needs h_water_till
+  time:
+    start: 0.0
+    end: 50.0
+    save: 2.0
+    step_max: 5.0
+  enthalpy:
+    numerics:
+      Nz: 11
+  enthalpy_hdiff:
+    max_substeps: 20
+
+outputs:
+  write_ncdf:
+    output_file: flat_stripesresults.nc
+    vars_to_save: [topg, usurf, thk, E, T]

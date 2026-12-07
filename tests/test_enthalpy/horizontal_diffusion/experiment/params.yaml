@@ -29,7 +29,7 @@ processes:
   time:
     start: 0.0
     end: 20.0
-    save: 10.0
+    save: 2.0
     step_max: 5.0
   enthalpy:
     numerics:
@@ -40,4 +40,4 @@ processes:
 outputs:
   write_ncdf:
     output_file: results.nc
-    vars_to_save: [thk, E, T, omega]
+    vars_to_save: [topg, usurf, thk, E, T, omega]

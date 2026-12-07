@@ -1,0 +1,9 @@
+flat_stripes:
+  nx: 48           # cells along x (6 bands)
+  ny: 5            # cells along y (uniform in y)
+  dx: 10.0         # m
+  H: 1000.0        # m, uniform thickness on a flat bed
+  band_width: 80.0 # m, width of each temperature band
+  T_cold: -25.0    # °C
+  T_warm: -5.0     # °C
+  T_air: -15.0     # °C, constant air temperature

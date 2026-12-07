@@ -162,7 +162,18 @@ def build_property_catalog(ds: xr.Dataset) -> dict:
         else:
             colorscale = EXTRA_COLORSCALES[next_cycled % len(EXTRA_COLORSCALES)]
             next_cycled += 1
-        catalog[label] = (var, label, colorscale)
+
+        # 3-D fields (e.g. E, T on the enthalpy levels): the glacier surface
+        # is colored by a 2-D map, so offer a few levels, keyed (var, index).
+        vertical = [d for d in ds[var].dims if d not in ("y", "x", frame_dim_of(ds))]
+        if not vertical:
+            catalog[label] = (var, label, colorscale)
+        elif len(vertical) == 1:
+            nz = ds.sizes[vertical[0]]
+            levels = {"base": 0, "middle": nz // 2, "surface": nz - 1}
+            for name, k in levels.items():
+                level_label = f"{label}, {name} (level {k})"
+                catalog[level_label] = ((var, k), level_label, colorscale)
 
     # Prefix every dropdown entry with a map emoji; the axis/colorbar label
     # stored alongside it (the tuple's second element) is left unprefixed.
@@ -282,6 +293,10 @@ def extract_property(ds, key, label, colorscale, vmin_clamp=None, vmax_clamp=Non
         arr = np.array(ds.slidingco if "slidingco" in ds else ds.tau_ref)
     elif key == "thickness":
         arr = np.array(ds.thk)
+    elif isinstance(key, tuple):  # (var, level) of a 3-D field
+        var, k = key
+        vertical = next(d for d in ds[var].dims if d not in ("y", "x", frame_dim_of(ds)))
+        arr = np.array(ds[var].isel({vertical: k}).transpose(frame_dim_of(ds), "y", "x"))
     else:
         arr = np.array(ds[key])
 

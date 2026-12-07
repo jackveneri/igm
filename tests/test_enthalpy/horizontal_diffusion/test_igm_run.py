@@ -8,60 +8,24 @@ End-to-end run of the `enthalpy_hdiff` user module through `igm_run`.
 
 Runs a short coupled simulation (iceflow + enthalpy + hydrology) on a
 synthetic tilted glacier with the user module listed, and once more with it
-removed from the config (`~processes.enthalpy_hdiff`), and checks that it is
-loaded from `user/code/processes`, stays finite and physical, and changes
-the enthalpy field.
-
-`igm_run` runs in a subprocess so it gets a fresh TensorFlow runtime. On
-macOS it runs on CPU (`core.hardware.visible_gpus=[]`), since TF-Metal fails
-in the iceflow optimizer; once another test has initialised TF on the GPU,
-it can no longer be hidden in-process. Elsewhere it uses the GPU, so GPU
-memory is allocated on demand: otherwise the pytest process, which ran the
-other TF tests, holds nearly all of it and the subprocess runs out.
+removed from the config, and checks that it is loaded from
+`user/code/processes`, stays finite and physical, and changes the enthalpy
+field. Both temperature fields and their difference (on - off) are written
+to `output/test_igm_run.nc`.
 """
-
-import os
-import subprocess
-import sys
 
 import numpy as np
 import pytest
-from netCDF4 import Dataset
-from omegaconf import OmegaConf
+
+from .runner import HERE, run_igm, write_on_off
 
 pytestmark = pytest.mark.slow
 
-HERE = os.path.dirname(os.path.abspath(__file__))
-
-# Read by TF when it first initialises the GPU, i.e. after collection, so it
-# also applies to the TF tests in this pytest process (and the subprocess).
-os.environ.setdefault("TF_FORCE_GPU_ALLOW_GROWTH", "true")
-CPU_ONLY = ["core.hardware.visible_gpus=[]"] if sys.platform == "darwin" else []
-
-
-def _run(run_dir, enabled: bool) -> dict:
-    cmd = [
-        sys.executable,
-        "-c",
-        "import sys; from igm.igm_run import main; sys.argv[0] = 'igm_run'; main()",
-        "+experiment=params",
-        *CPU_ONLY,
-        "processes.iceflow.unified.nbit_init=50",
-        f"hydra.run.dir={run_dir}",
-    ] + ([] if enabled else ["~processes.enthalpy_hdiff"])
-    proc = subprocess.run(cmd, cwd=HERE, capture_output=True, text=True, timeout=900)
-    assert proc.returncode == 0, proc.stdout[-3000:] + proc.stderr[-3000:]
-
-    cfg = OmegaConf.load(run_dir / ".hydra" / "config.yaml")
-    with Dataset(run_dir / "results.nc") as nc:
-        out = {v: np.asarray(nc.variables[v][:]) for v in ("E", "T", "thk")}
-    out["cfg"] = cfg
-    return out
-
 
 def test_igm_run_with_horizontal_diffusion(tmp_path) -> None:
-    on = _run(tmp_path / "on", enabled=True)
-    off = _run(tmp_path / "off", enabled=False)
+    on = run_igm(tmp_path / "on", "params", enabled=True)
+    off = run_igm(tmp_path / "off", "params", enabled=False)
+    write_on_off(HERE / "output" / "test_igm_run.nc", on, off)
 
     cfg_hd = on["cfg"].processes.enthalpy_hdiff
     assert cfg_hd.slope_correction is True
