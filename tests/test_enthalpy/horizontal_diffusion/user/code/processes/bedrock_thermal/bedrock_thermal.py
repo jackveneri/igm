@@ -1,0 +1,422 @@
+#!/usr/bin/env python3
+
+# Copyright (C) 2021-2025 IGM authors
+# Published under the GNU GPL (Version 3), check at the LICENSE file
+
+"""
+User module `bedrock_thermal`: 3D heat conduction in the bedrock under the ice.
+
+The built-in `enthalpy` process has no bedrock: its base takes a prescribed
+heat flux, `state.basal_heat_flux`. This module adds a rock layer from the
+bed `topg` down to a flat bottom `depth` metres below the lowest bed point,
+solves heat conduction in it, and couples it to the ice:
+
+    top, under ice      T_rock = basal ice temperature      (Dirichlet)
+    top, ice-free       T_rock = mean air temperature        (Dirichlet)
+    bottom (flat)       k dT/dz = -G, geothermal flux        (Neumann)
+    lateral edges       zero flux
+    to the ice          basal_heat_flux = q_bed, from the energy balance of
+                        the top half-cell (see `bed_flux`)
+
+The ice side keeps the built-in basal treatment, so where the bed is
+temperate the flux mismatch becomes basal melt (Stefan condition).
+
+Rock temperature T obeys rho c dT/dt = div(k grad T): no advection, no
+phase change. In the terrain-following coordinate zeta = (z - z_bot) / H,
+H = topg - z_bot, the operator splits as in `enthalpy_hdiff`:
+
+    div(K grad T) = (1/H) div(H K (grad T - S dT/dz))       (A) horizontal
+                  - d/dz(K S . grad T)                      (B) mixed vertical
+                  + d/dz(K (1 + |S|^2) dT/dz)               (C) vertical
+
+(A) and (B) are explicit (sub-cycled), (C) is implicit (tridiagonal).
+`horizontal: False` drops (A) and (B) and the factor (1 + |S|^2): each
+column then conducts heat only vertically, as in a 1D bedrock model.
+
+Order: list it after `enthalpy`. Each update reads the ice temperature the
+enthalpy update has just produced, advances the rock, and sets the flux the
+ice uses in the next step (explicit coupling, lagged by one step).
+
+State: `T_rock` (K) and `z_rock` (m) on (Nz, ny, nx), level 0 at the
+bottom; `T_bed` (K), rock temperature at the bed, and `q_rock` (W m^-2),
+the flux into the ice, on (ny, nx).
+"""
+
+import warnings
+from typing import Tuple
+
+import numpy as np
+import tensorflow as tf
+from omegaconf import DictConfig
+
+from igm.processes.enthalpy.temperature import compute_pmp, compute_temperature
+from igm.processes.iceflow.vertical.utils import compute_zeta
+
+SPY = 31556926.0  # seconds per year, as in the built-in enthalpy solver
+
+# ---------------------------------------------------------------------------
+# IGM module interface
+# ---------------------------------------------------------------------------
+
+
+def initialize(cfg: DictConfig, state) -> None:
+    """Build the rock grid and its initial temperature, optionally spun up."""
+    cfg_r = cfg.processes.bedrock_thermal
+    if "enthalpy" not in cfg.processes or not hasattr(state, "E"):
+        raise ValueError(
+            "bedrock_thermal couples to the `enthalpy` process: list it after "
+            "`enthalpy` in the processes."
+        )
+
+    zeta = rock_levels(int(cfg_r.Nz), float(cfg_r.vert_spacing))
+    z_bot = float(tf.reduce_min(state.topg)) - float(cfg_r.depth)
+    state.z_rock = rock_elevation(zeta, state.topg, z_bot)
+
+    # Exact 1D steady state for each column: linear, gradient G / k
+    k, _, G = _properties(cfg_r)
+    T_top = top_temperature(cfg, state)
+    state.T_rock = T_top[None] + (G / k) * (state.topg[None] - state.z_rock)
+    state.q_rock = G * tf.ones_like(T_top)
+
+    if cfg_r.spinup:
+        spinup(cfg, state, T_top)
+
+    _set_coupling(cfg, state)
+
+
+def update(cfg: DictConfig, state) -> None:
+    """Advance the rock by one step and pass the heat flux to the ice."""
+    if hasattr(state, "logger"):
+        state.logger.info(f"Update BEDROCK_THERMAL at time: {state.t.numpy()}")
+    step(cfg, state, top_temperature(cfg, state), float(state.dt) * SPY)
+    _set_coupling(cfg, state)
+
+
+def finalize(cfg: DictConfig, state) -> None:
+    pass
+
+
+# ---------------------------------------------------------------------------
+# Driver
+# ---------------------------------------------------------------------------
+
+
+def _properties(cfg_r) -> Tuple[float, float, float]:
+    """Conductivity k (W m^-1 K^-1), diffusivity kappa (m^2 s^-1), flux G."""
+    k = float(cfg_r.conductivity)
+    if cfg_r.diffusivity is not None:
+        kappa = float(cfg_r.diffusivity)
+    else:
+        kappa = k / (float(cfg_r.density) * float(cfg_r.heat_capacity))
+    return k, kappa, float(cfg_r.geothermal_flux)
+
+
+def top_temperature(cfg: DictConfig, state) -> tf.Tensor:
+    """Dirichlet value at the top: basal ice temperature, or air temperature."""
+    cfg_r = cfg.processes.bedrock_thermal
+    thr = cfg.processes.iceflow.physics.thr_ice_thk
+    T_pmp_ref = cfg.processes.enthalpy.thermal.T_pmp_ref
+
+    E_pmp, _ = compute_pmp(cfg, state)
+    T_ice, _ = compute_temperature(cfg, state, E_pmp)
+    T_air = tf.reduce_mean(state.air_temp, axis=0) + cfg_r.surface_T_offset + T_pmp_ref
+    return tf.where(state.thk > thr, T_ice[0], T_air)
+
+
+def step(cfg: DictConfig, state, T_top: tf.Tensor, dt_s: float) -> None:
+    """
+    One time step dt_s (s): explicit (A)+(B), then implicit (C), then the
+    flux through the bed, `state.q_rock` (W m^-2).
+    """
+    if dt_s <= 0.0:  # the time process can hand out a zero step
+        return
+    cfg_r = cfg.processes.bedrock_thermal
+    k, kappa, G = _properties(cfg_r)
+    rho_c = k / kappa
+    horizontal = bool(cfg_r.horizontal)
+    dx = state.dx
+
+    Sx_f, Sy_f, Sx, Sy = layer_slopes(state.z_rock, dx)
+    H = state.z_rock[-1] - state.z_rock[0]
+    T_top_old = state.T_rock[-1]
+    lateral_top = tf.zeros_like(T_top_old)  # time mean of (A)+(B) at the top
+    below_top = tf.concat(
+        [tf.ones_like(state.T_rock[:-1]), tf.zeros_like(state.T_rock[:1])], 0
+    )
+
+    if horizontal:
+        n_sub, r = stable_substeps(state.z_rock, Sx, Sy, float(dx), dt_s, kappa)
+        if n_sub > cfg_r.max_substeps:
+            warnings.warn(
+                f"Bedrock horizontal diffusion: diffusion number {r:.2f} would "
+                f"need {n_sub} sub-steps; capped at {cfg_r.max_substeps}."
+            )
+            n_sub = int(cfg_r.max_substeps)
+        dt_sub = tf.constant(dt_s / n_sub, dtype=state.T_rock.dtype)
+        for _ in range(n_sub):
+            tend = compute_horizontal_diffusion(
+                state.T_rock, state.z_rock, H, Sx_f, Sy_f, Sx, Sy, dx, kappa, dt_sub
+            )
+            state.T_rock = state.T_rock + dt_sub * tend * below_top
+            lateral_top = lateral_top + tend[-1] / n_sub
+        factor = vertical_factor(Sx, Sy)
+    else:
+        factor = tf.ones_like(state.z_rock[1:])
+
+    dt = tf.constant(dt_s, dtype=state.T_rock.dtype)
+    state.T_rock = solve_vertical(
+        state.T_rock, state.z_rock, kappa * factor, T_top, G / rho_c, dt
+    )
+    state.q_rock = bed_flux(
+        state.T_rock, state.z_rock, kappa * factor[-1], T_top_old, lateral_top, dt, rho_c
+    )
+
+
+def spinup(cfg: DictConfig, state, T_top: tf.Tensor) -> None:
+    """Integrate with fixed top temperature until steady (or spinup_years)."""
+    cfg_r = cfg.processes.bedrock_thermal
+    dt_yr = float(cfg_r.spinup_dt)
+    n_max = int(np.ceil(float(cfg_r.spinup_years) / dt_yr))
+    change = np.inf
+    for i in range(n_max):
+        T_old = state.T_rock
+        step(cfg, state, T_top, dt_yr * SPY)
+        change = float(tf.reduce_max(tf.abs(state.T_rock - T_old))) / dt_yr
+        if change < cfg_r.spinup_tol:
+            break
+    if hasattr(state, "logger"):
+        state.logger.info(
+            f"bedrock_thermal spin-up: {(i + 1) * dt_yr:.0f} years, "
+            f"last change {change:.2e} K/yr"
+        )
+
+
+def _set_coupling(cfg: DictConfig, state) -> None:
+    """Heat flux from the rock into the ice, and the bed temperature."""
+    state.basal_heat_flux = state.q_rock
+    state.T_bed = state.T_rock[-1]
+
+
+# ---------------------------------------------------------------------------
+# Grid
+# ---------------------------------------------------------------------------
+
+
+def rock_levels(Nz: int, vert_spacing: float) -> tf.Tensor:
+    """Levels zeta in [0, 1], 0 at the bottom, refined towards the bed (1)."""
+    zeta_down = compute_zeta(Nz, 1.0 / vert_spacing)  # refined at 0
+    return 1.0 - tf.reverse(zeta_down, axis=[0])
+
+
+def rock_elevation(zeta: tf.Tensor, topg: tf.Tensor, z_bot: float) -> tf.Tensor:
+    """Elevation (m) of the rock nodes (Nz, ny, nx): flat bottom, top at topg."""
+    zeta = tf.cast(zeta, topg.dtype)[:, None, None]
+    return z_bot + zeta * (topg[None] - z_bot)
+
+
+def _div_x(F, dx):
+    F = tf.pad(F, [[0, 0], [0, 0], [1, 1]])
+    return (F[..., 1:] - F[..., :-1]) / dx
+
+
+def _div_y(F, dx):
+    F = tf.pad(F, [[0, 0], [1, 1], [0, 0]])
+    return (F[..., 1:, :] - F[..., :-1, :]) / dx
+
+
+def _node_x(F):
+    """Average x-face values onto nodes (one face at the domain edges)."""
+    Fp = tf.pad(F, [[0, 0], [0, 0], [1, 1]])
+    n = tf.pad(tf.ones_like(F[:1, :1]), [[0, 0], [0, 0], [1, 1]])
+    n = n[..., 1:] + n[..., :-1]
+    return (Fp[..., 1:] + Fp[..., :-1]) / n
+
+
+def _node_y(F):
+    Fp = tf.pad(F, [[0, 0], [1, 1], [0, 0]])
+    n = tf.pad(tf.ones_like(F[:1, :, :1]), [[0, 0], [1, 1], [0, 0]])
+    n = n[:, 1:] + n[:, :-1]
+    return (Fp[:, 1:] + Fp[:, :-1]) / n
+
+
+@tf.function
+def layer_slopes(z: tf.Tensor, dx: tf.Tensor) -> Tuple[tf.Tensor, ...]:
+    """Slopes of the coordinate surfaces on x/y faces and on nodes."""
+    Sx_f = (z[:, :, 1:] - z[:, :, :-1]) / dx
+    Sy_f = (z[:, 1:, :] - z[:, :-1, :]) / dx
+    return Sx_f, Sy_f, _node_x(Sx_f), _node_y(Sy_f)
+
+
+@tf.function
+def vertical_factor(Sx: tf.Tensor, Sy: tf.Tensor) -> tf.Tensor:
+    """Factor (1 + |S|^2) on layer interfaces (Nz-1, ny, nx), term (C)."""
+    S2 = Sx * Sx + Sy * Sy
+    return 1.0 + 0.5 * (S2[1:] + S2[:-1])
+
+
+# ---------------------------------------------------------------------------
+# Kernels
+# ---------------------------------------------------------------------------
+
+
+@tf.function
+def compute_horizontal_diffusion(
+    T: tf.Tensor,
+    z: tf.Tensor,
+    H: tf.Tensor,
+    Sx_f: tf.Tensor,
+    Sy_f: tf.Tensor,
+    Sx: tf.Tensor,
+    Sy: tf.Tensor,
+    dx: tf.Tensor,
+    kappa: float,
+    taper_dt: tf.Tensor,
+) -> tf.Tensor:
+    """
+    Explicit tendency of terms (A) and (B), in K s^-1.
+
+    Also returned at the top node, whose temperature is set by the Dirichlet
+    condition: there it is the lateral heat gain of the top half-cell, which
+    `bed_flux` passes on to the ice. At the flat bottom S = 0, so only the
+    along-layer part of (A) acts there.
+    """
+    dz_c = tf.maximum(z[2:] - z[:-2], 1e-3)
+    Tz = tf.concat(
+        [
+            (T[1:2] - T[0:1]) / tf.maximum(z[1:2] - z[0:1], 1e-3),
+            (T[2:] - T[:-2]) / dz_c,
+            (T[-1:] - T[-2:-1]) / tf.maximum(z[-1:] - z[-2:-1], 1e-3),
+        ],
+        axis=0,
+    )
+
+    # Safety taper of the explicit slope terms (inactive with enough sub-steps)
+    dz_loc = tf.maximum(tf.concat([dz_c[:1], dz_c, dz_c[-1:]], axis=0) / 2.0, 1e-3)
+    r_c = 4.0 * kappa * taper_dt * tf.sqrt(Sx * Sx + Sy * Sy) / (dx * dz_loc)
+    taper = tf.minimum(1.0, 0.5 / tf.maximum(r_c, 1e-12))
+    tx = tf.minimum(taper[:, :, 1:], taper[:, :, :-1])
+    ty = tf.minimum(taper[:, 1:, :], taper[:, :-1, :])
+
+    Hx = 0.5 * (H[:, 1:] + H[:, :-1])
+    Hy = 0.5 * (H[1:, :] + H[:-1, :])
+    dTdx_f = (T[:, :, 1:] - T[:, :, :-1]) / dx
+    dTdy_f = (T[:, 1:, :] - T[:, :-1, :]) / dx
+    Tzx = 0.5 * (Tz[:, :, 1:] + Tz[:, :, :-1])
+    Tzy = 0.5 * (Tz[:, 1:, :] + Tz[:, :-1, :])
+
+    # (A)
+    Fx = Hx * kappa * (dTdx_f - tx * Sx_f * Tzx)
+    Fy = Hy * kappa * (dTdy_f - ty * Sy_f * Tzy)
+    tend = (_div_x(Fx, dx) + _div_y(Fy, dx)) / H[None]
+
+    # (B)
+    Gn = -kappa * taper * (Sx * _node_x(dTdx_f) + Sy * _node_y(dTdy_f))
+    G_half = 0.5 * (Gn[1:] + Gn[:-1])
+    dGdz = (G_half[1:] - G_half[:-1]) / tf.maximum(0.5 * dz_c, 1e-3)
+    # Half-cells at the bottom (S = 0, so no mixed flux through it) and at
+    # the bed (Gn there crosses the bed): what leaves a neighbour arrives
+    dz_bot = tf.maximum(z[1:2] - z[0:1], 1e-3)
+    dz_top = tf.maximum(z[-1:] - z[-2:-1], 1e-3)
+    dGdz_bot = G_half[:1] / (0.5 * dz_bot)
+    dGdz_top = (Gn[-1:] - G_half[-1:]) / (0.5 * dz_top)
+    return tend + tf.concat([dGdz_bot, dGdz, dGdz_top], axis=0)
+
+
+@tf.function
+def solve_vertical(
+    T: tf.Tensor,
+    z: tf.Tensor,
+    K_half: tf.Tensor,
+    T_top: tf.Tensor,
+    flux_bot: float,
+    dt: tf.Tensor,
+) -> tf.Tensor:
+    """
+    Backward-Euler finite-volume step of term (C) in every column.
+
+    Args:
+        T, z: Temperature (K) and node elevation (m) (Nz, ny, nx).
+        K_half: Vertical diffusivity on interfaces (m^2 s^-1) (Nz-1, ny, nx).
+        T_top: Dirichlet temperature of the top node (K) (ny, nx).
+        flux_bot: Upward flux through the bottom, G / (rho c) (K m s^-1).
+        dt: Time step (s).
+    """
+    dz = z[1:] - z[:-1]
+    a = K_half / dz  # conductance of each interface
+    V = tf.concat([0.5 * dz[:1], 0.5 * (dz[1:] + dz[:-1]), tf.zeros_like(dz[:1])], 0)
+    zero = tf.zeros_like(T[:1])
+    a_below = tf.concat([zero, a], 0)  # interface under each node
+    a_above = tf.concat([a, zero], 0)  # interface over each node
+    is_top = tf.concat([tf.zeros_like(T[:-1]), tf.ones_like(T[:1])], 0)
+
+    main = (V / dt + a_below + a_above) * (1.0 - is_top) + is_top
+    sub = -a_below * (1.0 - is_top)
+    sup = -a_above
+    bottom = tf.concat([tf.ones_like(T[:1]), tf.zeros_like(T[1:])], 0)
+    rhs = (V / dt * T + bottom * flux_bot) * (1.0 - is_top) + is_top * T_top[None]
+
+    # Columns as the batch: (ny, nx, Nz); compact format [super, main, sub]
+    perm = [1, 2, 0]
+    diags = tf.stack(
+        [tf.transpose(sup, perm), tf.transpose(main, perm), tf.transpose(sub, perm)],
+        axis=-2,
+    )
+    sol = tf.linalg.tridiagonal_solve(diags, tf.transpose(rhs, perm), diagonals_format="compact")
+    return tf.transpose(sol, [2, 0, 1])
+
+
+@tf.function
+def top_heat_flux(T: tf.Tensor, z: tf.Tensor, k: float) -> tf.Tensor:
+    """Conductive flux (W m^-2) between the two top nodes: q_bed in steady 1D."""
+    return k * (T[-2] - T[-1]) / tf.maximum(z[-1] - z[-2], 1e-3)
+
+
+@tf.function
+def bed_flux(
+    T: tf.Tensor,
+    z: tf.Tensor,
+    K_top: tf.Tensor,
+    T_top_old: tf.Tensor,
+    lateral_top: tf.Tensor,
+    dt: tf.Tensor,
+    rho_c: float,
+) -> tf.Tensor:
+    """
+    Heat flux (W m^-2) leaving the rock through the bed, into the ice.
+
+    Energy balance of the top half-cell (thickness dz/2), whose temperature
+    the Dirichlet condition sets from outside:
+
+        q_bed = F_below + rho c (dz/2) (lateral - dT_top/dt)
+
+    F_below is the flux the implicit solve passes through the face under the
+    half-cell, `lateral` the gain from (A)+(B) in it. What the half-cell
+    neither keeps nor receives sideways goes to the ice, so the rock loses
+    exactly what the ice gets. It is the bed value of -k dT/dz to second
+    order, and F_below alone in steady 1D.
+
+    Args:
+        T, z: Temperature (K) and elevation (m) after the step (Nz, ny, nx).
+        K_top: Vertical diffusivity of the top interface (m^2 s^-1) (ny, nx).
+        T_top_old: Top temperature before the step (K) (ny, nx).
+        lateral_top: Mean (A)+(B) tendency at the top node (K s^-1) (ny, nx).
+        dt: Time step (s).
+        rho_c: Volumetric heat capacity (J m^-3 K^-1).
+    """
+    dz = tf.maximum(z[-1] - z[-2], 1e-3)
+    F_below = K_top * (T[-2] - T[-1]) / dz
+    return rho_c * (F_below + 0.5 * dz * (lateral_top - (T[-1] - T_top_old) / dt))
+
+
+def stable_substeps(
+    z: tf.Tensor, Sx: tf.Tensor, Sy: tf.Tensor, dx: float, dt_s: float, kappa: float
+) -> Tuple[int, float]:
+    """Sub-steps so that 4 K dt / dx^2 <= 0.9 and the slope terms need no taper."""
+    r = 4.0 * kappa * dt_s / (dx * dx)
+    dz_c = (z[2:] - z[:-2]) / 2.0
+    dz_loc = tf.concat([dz_c[:1], dz_c, dz_c[-1:]], axis=0)
+    r_c = float(tf.reduce_max(
+        4.0 * kappa * dt_s * tf.sqrt(Sx * Sx + Sy * Sy) / (dx * dz_loc)
+    ))
+    n = max(r / 0.9, r_c / 0.5)
+    return max(1, int(np.ceil(n))), r

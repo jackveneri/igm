@@ -16,10 +16,10 @@ defaults:
     - flat_stripes
   - override /processes:
     - iceflow
+    - time  # before the processes that use dt (as in IGM examples)
     - enthalpy
     - enthalpy_hdiff  # user module: horizontal diffusion for enthalpy
     - subglacial_hydrology
-    - time
   - override /outputs:
     - write_ncdf
 

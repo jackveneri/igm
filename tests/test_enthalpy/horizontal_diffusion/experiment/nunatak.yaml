@@ -1,0 +1,48 @@
+# @package _global_
+
+# Nunatak experiment: enthalpy with horizontal diffusion (enthalpy_hdiff)
+# coupled to 3D conduction in the bedrock (bedrock_thermal). Fixed geometry
+# (no thk process). Switch off with ~processes.enthalpy_hdiff and/or
+# processes.bedrock_thermal.horizontal=False.
+
+hydra:
+  run:
+    dir: outputs
+
+defaults:
+  - /user/conf/inputs@inputs: nunatak
+  - /user/conf/processes@processes: [enthalpy_hdiff, bedrock_thermal]
+  - override /inputs:
+    - nunatak
+  - override /processes:
+    - iceflow
+    - time  # before the processes that use dt (as in IGM examples)
+    - enthalpy
+    - enthalpy_hdiff
+    - bedrock_thermal  # after enthalpy: reads the new basal ice temperature
+    - subglacial_hydrology
+  - override /outputs:
+    - write_ncdf
+
+core:
+  # The built-in enthalpy metadata lists W, created by iceflow's first update
+  check_module_needs: False
+
+processes:
+  subglacial_hydrology:
+    mode: till_storage
+  time:
+    start: 0.0
+    end: 200.0
+    save: 100.0
+    step_max: 10.0
+  enthalpy:
+    numerics:
+      Nz: 11
+  enthalpy_hdiff:
+    max_substeps: 50
+
+outputs:
+  write_ncdf:
+    output_file: results.nc
+    vars_to_save: [thk, topg, usurf, E, T, T_rock, z_rock, T_bed, q_rock, basal_melt_rate]

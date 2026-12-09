@@ -1,0 +1,7 @@
+description: 3D heat conduction in the bedrock, coupled to the built-in enthalpy at the bed
+category: cryosphere
+type: experimental #  `core`, `community`, `experimental`, or `deprecated`
+authors: [Giacomo Veneri]
+needs: [topg, thk, E, air_temp]
+updates: [basal_heat_flux]
+diagnostics: [T_rock, z_rock, T_bed, q_rock]

@@ -35,22 +35,28 @@ os.environ.setdefault("TF_FORCE_GPU_ALLOW_GROWTH", "true")
 CPU_ONLY = ["core.hardware.visible_gpus=[]"] if sys.platform == "darwin" else []
 
 
-def run_igm(run_dir: Path, experiment: str, enabled: bool) -> dict:
-    """Run `+experiment=<experiment>` and return its outputs and config."""
+def run_igm(run_dir: Path, experiment: str, enabled: bool, nbit_init: int = 50) -> dict:
+    """
+    Run `+experiment=<experiment>` and return its outputs and config.
+
+    `nbit_init` is the number of iceflow iterations on the first step, from an
+    untrained emulator: 50 is enough for a qualitative run, but leaves a
+    spurious flow of ~0.1 m/yr where the true one is zero.
+    """
     cmd = [
         sys.executable,
         "-c",
         "import sys; from igm.igm_run import main; sys.argv[0] = 'igm_run'; main()",
         f"+experiment={experiment}",
         *CPU_ONLY,
-        "processes.iceflow.unified.nbit_init=50",
+        f"processes.iceflow.unified.nbit_init={nbit_init}",
         f"hydra.run.dir={run_dir}",
     ] + ([] if enabled else ["~processes.enthalpy_hdiff"])
     proc = subprocess.run(cmd, cwd=HERE, capture_output=True, text=True, timeout=900)
     assert proc.returncode == 0, proc.stdout[-3000:] + proc.stderr[-3000:]
 
     cfg = OmegaConf.load(run_dir / ".hydra" / "config.yaml")
-    with Dataset(run_dir / "results.nc") as nc:
+    with Dataset(run_dir / cfg.outputs.write_ncdf.output_file) as nc:
         out = {v: np.asarray(nc.variables[v][:]) for v in nc.variables}
     out["cfg"] = cfg
     numerics = cfg.processes.enthalpy.numerics

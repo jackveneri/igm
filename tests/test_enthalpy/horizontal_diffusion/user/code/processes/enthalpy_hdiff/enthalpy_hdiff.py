@@ -37,7 +37,12 @@ two functions *where they are called* inside the built-in enthalpy solver,
   built-in vertical solve;
 * `compute_diffusivity` in `igm.processes.enthalpy.solver.vertical.vertical`:
   multiplies the vertical diffusivity by (1 + |S|^2) for term (C), during
-  that vertical solve only.
+  that vertical solve only;
+* `compute_bc` and `compute_basal_melt_rate` in the same module: the basal
+  heat flux q is imposed as a gradient, which with the scaled diffusivity
+  would let (1 + |S_b|^2) q into the ice. The gradient is divided by that
+  factor, and the ice-side flux of the melt balance multiplied by it, so the
+  ice receives exactly q (geothermal or `bedrock_thermal`, plus friction).
 
 `update` has nothing left to do, so the module's place in the process list
 does not matter. `finalize` restores the built-in functions.
@@ -90,9 +95,11 @@ def initialize(cfg: DictConfig, state) -> None:
     vertical = importlib.import_module(_VERTICAL)
     if not _builtin:
         _builtin["update_vertical"] = solver.update_vertical
-        _builtin["compute_diffusivity"] = vertical.compute_diffusivity
+        for name in _VERTICAL_HOOKS:
+            _builtin[name] = getattr(vertical, name)
     solver.update_vertical = _update_vertical
-    vertical.compute_diffusivity = _compute_diffusivity
+    for name, hook in _VERTICAL_HOOKS.items():
+        setattr(vertical, name, hook)
 
 
 def update(cfg: DictConfig, state) -> None:
@@ -104,9 +111,9 @@ def finalize(cfg: DictConfig, state) -> None:
     """Restore the built-in enthalpy solver functions."""
     if _builtin:
         importlib.import_module(_SOLVER).update_vertical = _builtin["update_vertical"]
-        importlib.import_module(_VERTICAL).compute_diffusivity = _builtin[
-            "compute_diffusivity"
-        ]
+        vertical = importlib.import_module(_VERTICAL)
+        for name in _VERTICAL_HOOKS:
+            setattr(vertical, name, _builtin[name])
 
 
 # ---------------------------------------------------------------------------
@@ -132,6 +139,30 @@ def _compute_diffusivity(*args, **kwargs) -> tf.Tensor:
     """Built-in vertical diffusivity, scaled by (1 + |S|^2) if set."""
     K = _builtin["compute_diffusivity"](*args, **kwargs)
     return K if _K_scale is None else K * _K_scale
+
+
+def _compute_bc(E, E_pmp, E_s, h_water_till, dEdz_dry):
+    """Built-in basal BC; the Neumann gradient divided by (1 + |S_b|^2)."""
+    if _K_scale is not None:
+        dEdz_dry = dEdz_dry / _K_scale[0]
+    return _builtin["compute_bc"](E, E_pmp, E_s, h_water_till, dEdz_dry)
+
+
+def _compute_basal_melt_rate(E, E_pmp, E_s, h_water_till, q_basal, k_ice, *args):
+    """Built-in melt balance; the ice-side flux with the scaled diffusivity."""
+    if _K_scale is not None:
+        k_ice = k_ice * _K_scale[0]
+    return _builtin["compute_basal_melt_rate"](
+        E, E_pmp, E_s, h_water_till, q_basal, k_ice, *args
+    )
+
+
+# Functions replaced inside the built-in vertical solver module
+_VERTICAL_HOOKS = {
+    "compute_diffusivity": _compute_diffusivity,
+    "compute_bc": _compute_bc,
+    "compute_basal_melt_rate": _compute_basal_melt_rate,
+}
 
 
 def update_horizontal_diffusion(

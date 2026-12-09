@@ -45,8 +45,10 @@ def _analytic(T0: np.ndarray, dx: float, kappa: float, t: float) -> np.ndarray:
 
 
 def test_flat_stripes_on_off(tmp_path) -> None:
-    on = run_igm(tmp_path / "on", "flat_stripes", enabled=True)
-    off = run_igm(tmp_path / "off", "flat_stripes", enabled=False)
+    # Enough iceflow iterations that the slab is at rest (< 2 cm/yr): with
+    # the default 50, the spurious flow shifts the fronts by about one cell
+    on = run_igm(tmp_path / "on", "flat_stripes", enabled=True, nbit_init=500)
+    off = run_igm(tmp_path / "off", "flat_stripes", enabled=False, nbit_init=500)
     write_on_off(HERE / "output" / "test_flat_stripes.nc", on, off)
 
     cfg = on["cfg"]
@@ -61,8 +63,8 @@ def test_flat_stripes_on_off(tmp_path) -> None:
     assert np.isfinite(T_on).all() and np.isfinite(T_off).all()
 
     # No horizontal diffusion: the bands stay. The tolerance covers the
-    # spurious flow (a few cm/yr) of the iceflow solve on the flat slab,
-    # which smears the 20 K fronts by up to ~0.5 K.
+    # residual flow (~1 cm/yr) of the iceflow solve on the flat slab,
+    # which smears the 20 K fronts by ~0.2 K.
     drift = np.abs(T_off - T0)
     assert drift.max() < 1.0 and drift.mean() < 0.1
 
@@ -73,9 +75,8 @@ def test_flat_stripes_on_off(tmp_path) -> None:
     assert amp[-1] < 0.5 * T0.std()
     np.testing.assert_allclose(T_on.mean(axis=-1), T0.mean(), atol=0.05)
 
-    # ... as the analytic solution. The record at t=0 is written after the
-    # first time step, so compare from the next record on.
+    # ... as the analytic solution, at every record (t=0 is the initial state,
+    # since `time` runs before `enthalpy` in the process list)
     for i, t in enumerate(on["time"]):
-        if t > 0:
-            expected = _analytic(T0, float(cfg_in.dx), kappa, t * SPY)
-            np.testing.assert_allclose(T_on[i], np.broadcast_to(expected, T_on[i].shape), atol=0.1)
+        expected = _analytic(T0, float(cfg_in.dx), kappa, t * SPY)
+        np.testing.assert_allclose(T_on[i], np.broadcast_to(expected, T_on[i].shape), atol=0.1)

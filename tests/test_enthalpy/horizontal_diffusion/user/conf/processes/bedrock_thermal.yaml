@@ -1,0 +1,23 @@
+bedrock_thermal:
+  # Rock domain: from the bed down to a flat bottom `depth` m below the
+  # lowest bed point, on Nz terrain-following levels refined towards the bed.
+  depth: 2000.0
+  Nz: 21
+  vert_spacing: 4.0
+  # Rock properties. The diffusivity is k / (rho c) unless set explicitly.
+  conductivity: 2.5  # W m^-1 K^-1
+  density: 2700.0  # kg m^-3
+  heat_capacity: 850.0  # J kg^-1 K^-1
+  diffusivity: null  # m^2 s^-1
+  geothermal_flux: 0.065  # W m^-2, at the flat bottom
+  # Lateral conduction in the rock; False: vertical columns only (1D).
+  horizontal: True
+  # Offset (K) added to the mean air temperature on ice-free rock.
+  surface_T_offset: 0.0
+  # Spin-up at initialisation, with the initial top temperature held fixed:
+  # stops when the largest change drops below spinup_tol (K/yr).
+  spinup: True
+  spinup_years: 200000.0
+  spinup_dt: 500.0
+  spinup_tol: 1.0e-5
+  max_substeps: 200
