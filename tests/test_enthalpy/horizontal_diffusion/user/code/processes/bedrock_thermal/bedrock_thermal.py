@@ -11,7 +11,8 @@ heat flux, `state.basal_heat_flux`. This module adds a rock layer from the
 bed `topg` down to a flat bottom `depth` metres below the lowest bed point,
 solves heat conduction in it, and couples it to the ice:
 
-    top, under ice      T_rock = basal ice temperature      (Dirichlet)
+    top, under ice      T_rock = basal ice temperature      (Dirichlet,
+                        relaxed over `coupling_time`, see `relax_top`)
     top, ice-free       T_rock = mean air temperature        (Dirichlet)
     bottom (flat)       k dT/dz = -G, geothermal flux        (Neumann)
     lateral edges       zero flux
@@ -88,7 +89,14 @@ def update(cfg: DictConfig, state) -> None:
     """Advance the rock by one step and pass the heat flux to the ice."""
     if hasattr(state, "logger"):
         state.logger.info(f"Update BEDROCK_THERMAL at time: {state.t.numpy()}")
-    step(cfg, state, top_temperature(cfg, state), float(state.dt) * SPY)
+    dt_yr = float(state.dt)
+    T_top = relax_top(
+        state.T_rock[-1],
+        top_temperature(cfg, state),
+        dt_yr,
+        float(cfg.processes.bedrock_thermal.coupling_time),
+    )
+    step(cfg, state, T_top, dt_yr * SPY)
     _set_coupling(cfg, state)
 
 
@@ -121,6 +129,29 @@ def top_temperature(cfg: DictConfig, state) -> tf.Tensor:
     T_ice, _ = compute_temperature(cfg, state, E_pmp)
     T_air = tf.reduce_mean(state.air_temp, axis=0) + cfg_r.surface_T_offset + T_pmp_ref
     return tf.where(state.thk > thr, T_ice[0], T_air)
+
+
+def relax_top(T_now: tf.Tensor, T_target: tf.Tensor, dt_yr: float, tau_yr: float) -> tf.Tensor:
+    """Under-relaxed top temperature: follows the target over `tau_yr` years.
+
+    The coupling is lagged by one step (Dirichlet to the rock, Neumann to the
+    ice). Where the rock's top half-cell holds much more heat per kelvin than
+    the ice's basal cell (thin ice), forcing the rock to a sudden jump of the
+    basal ice temperature releases its stored heat into the ice in one step,
+    which overshoots and flips the ice base back: a flicker. Relaxing the top
+    temperature,
+
+        T_top = T_now + (1 - exp(-dt/tau)) (T_target - T_now),
+
+    releases that heat over ~tau instead. Energy stays conserved, since the
+    ice still receives exactly what the rock gives up (see `bed_flux`);
+    continuity of temperature at the bed holds after ~tau, which is short
+    against the thermal time scales of interest. tau = 0: no relaxation.
+    """
+    if tau_yr <= 0.0:
+        return T_target
+    theta = 1.0 - float(np.exp(-max(dt_yr, 0.0) / tau_yr))
+    return T_now + theta * (T_target - T_now)
 
 
 def step(cfg: DictConfig, state, T_top: tf.Tensor, dt_s: float) -> None:

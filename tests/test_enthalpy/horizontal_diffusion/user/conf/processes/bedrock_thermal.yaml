@@ -14,6 +14,10 @@ bedrock_thermal:
   horizontal: True
   # Offset (K) added to the mean air temperature on ice-free rock.
   surface_T_offset: 0.0
+  # Years over which the rock's top temperature follows the basal ice
+  # temperature (under-relaxation of the lagged coupling; stops the flux
+  # flicker under thin ice). 0: impose it at once.
+  coupling_time: 10.0
   # Spin-up at initialisation, with the initial top temperature held fixed:
   # stops when the largest change drops below spinup_tol (K/yr).
   spinup: True
