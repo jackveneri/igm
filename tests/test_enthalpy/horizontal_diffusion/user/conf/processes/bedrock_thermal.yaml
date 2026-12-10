@@ -16,8 +16,13 @@ bedrock_thermal:
   surface_T_offset: 0.0
   # Years over which the rock's top temperature follows the basal ice
   # temperature (under-relaxation of the lagged coupling; stops the flux
-  # flicker under thin ice). 0: impose it at once.
-  coupling_time: 10.0
+  # flicker under thin ice). 0: impose it at once. Steady states do not
+  # depend on it.
+  coupling_time: 100.0
+  # Cap on the fraction of the way to the basal ice temperature moved per
+  # step, 1 - exp(-dt/coupling_time): keeps the coupling stable for long
+  # steps (the lag then becomes dt / max_coupling_fraction).
+  max_coupling_fraction: 0.1
   # Spin-up at initialisation, with the initial top temperature held fixed:
   # stops when the largest change drops below spinup_tol (K/yr).
   spinup: True

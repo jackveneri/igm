@@ -170,6 +170,15 @@ def test_relax_top_is_exponential() -> None:
     np.testing.assert_array_equal(bt.relax_top(T_now, T_target, 5.0, 0.0), T_target)
 
 
+def test_relax_top_caps_fraction_per_step() -> None:
+    """Long steps move at most max_fraction of the way; short ones are not capped."""
+    T_now, T_target = tf.constant([250.0]), tf.constant([260.0])
+    long = bt.relax_top(T_now, T_target, 10.0, 10.0, 0.1)  # 1 - e^-1 = 0.63 -> 0.1
+    np.testing.assert_allclose(long, [251.0], rtol=1e-6)
+    short = bt.relax_top(T_now, T_target, 1.0, 100.0, 0.1)  # 0.00995, below the cap
+    np.testing.assert_allclose(short, [250.0 + 10 * (1 - np.exp(-0.01))], rtol=1e-6)
+
+
 def _run_nunatak(run_dir, *overrides) -> dict:
     """Short nunatak run (flat ice surface, fixed seed); all saved records."""
     cmd = [
@@ -218,15 +227,18 @@ def test_igm_run_nunatak_lagged_coupling(tmp_path) -> None:
     temperature, so continuity holds only where the target stands still:
 
     * ice-free rock: the air temperature, fixed, exactly;
-    * ice whose base is steady between the last two records, after >= 5 tau
-      (residual e^-5 < 1%): to 0.05 K;
+    * ice whose base changes slowly (rate r) between the last two records,
+      after >= 5 lags: to 0.05 K plus the lag offset of a ramp, r * lag
+      (lag = tau, or dt / max_coupling_fraction where that cap binds);
     * elsewhere the relaxed value is a weighted mean of past targets, so it
       stays within the range the basal temperature went through.
     """
-    out = _run_nunatak(tmp_path, "processes.time.end=50.0")
+    out = _run_nunatak(tmp_path, "processes.time.end=500.0")
     cfg, ice = out["cfg"], out["ice"]
-    tau = float(cfg.processes.bedrock_thermal.coupling_time)
-    assert tau > 0.0 and out["time"][-1] >= 5 * tau
+    cfg_r = cfg.processes.bedrock_thermal
+    tau = float(cfg_r.coupling_time)
+    lag = max(tau, float(cfg.processes.time.step_max) / float(cfg_r.max_coupling_fraction))
+    assert tau > 0.0 and out["time"][-1] >= 5 * lag
 
     c_in = cfg.inputs.nunatak
     T_air = (c_in.T_sea_level - c_in.lapse_rate * out["usurf"][-1]
@@ -238,7 +250,8 @@ def test_igm_run_nunatak_lagged_coupling(tmp_path) -> None:
     rate = np.abs(T_base[-1] - T_base[-2]) / (out["time"][-1] - out["time"][-2])
     steady = ice & (rate < 1e-3)  # K/yr
     assert steady.sum() > 0.9 * ice.sum()  # the check covers most of the bed
-    np.testing.assert_allclose(T_bed[steady], T_base[-1][steady], atol=0.05)
+    tol = 0.05 + 1.5 * rate * lag  # 1.5: margin, the rate is from two records
+    assert (np.abs(T_bed - T_base[-1]) <= tol)[steady].all()
 
     moving = ice & ~steady
     lo, hi = T_base.min(axis=0) - 0.1, T_base.max(axis=0) + 0.1

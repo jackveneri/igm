@@ -90,12 +90,14 @@ def update(cfg: DictConfig, state) -> None:
     """Advance the rock by one step and pass the heat flux to the ice."""
     if hasattr(state, "logger"):
         state.logger.info(f"Update BEDROCK_THERMAL at time: {state.t.numpy()}")
+    cfg_r = cfg.processes.bedrock_thermal
     dt_yr = float(state.dt)
     T_top = relax_top(
         state.T_rock[-1],
         top_temperature(cfg, state),
         dt_yr,
-        float(cfg.processes.bedrock_thermal.coupling_time),
+        float(cfg_r.coupling_time),
+        float(cfg_r.max_coupling_fraction),
     )
     step(cfg, state, T_top, dt_yr * SPY)
     check_finite(state, "T_rock q_rock E", "bedrock_thermal")
@@ -133,7 +135,13 @@ def top_temperature(cfg: DictConfig, state) -> tf.Tensor:
     return tf.where(state.thk > thr, T_ice[0], T_air)
 
 
-def relax_top(T_now: tf.Tensor, T_target: tf.Tensor, dt_yr: float, tau_yr: float) -> tf.Tensor:
+def relax_top(
+    T_now: tf.Tensor,
+    T_target: tf.Tensor,
+    dt_yr: float,
+    tau_yr: float,
+    max_fraction: float = 1.0,
+) -> tf.Tensor:
     """Under-relaxed top temperature: follows the target over `tau_yr` years.
 
     The coupling is lagged by one step (Dirichlet to the rock, Neumann to the
@@ -143,16 +151,27 @@ def relax_top(T_now: tf.Tensor, T_target: tf.Tensor, dt_yr: float, tau_yr: float
     which overshoots and flips the ice base back: a flicker. Relaxing the top
     temperature,
 
-        T_top = T_now + (1 - exp(-dt/tau)) (T_target - T_now),
+        T_top = T_now + theta (T_target - T_now),
+        theta = min(1 - exp(-dt/tau), max_fraction),
 
-    releases that heat over ~tau instead. Energy stays conserved, since the
-    ice still receives exactly what the rock gives up (see `bed_flux`);
-    continuity of temperature at the bed holds after ~tau, which is short
-    against the thermal time scales of interest. tau = 0: no relaxation.
+    releases that heat over several steps instead. What decides stability is
+    the fraction theta moved per step, not tau alone: the heat handed to the
+    ice in one step, ~ C_rock theta dT, must stay below what its basal cell
+    absorbs, ~ C_ice dT, i.e. theta <~ C_ice / C_rock (~1/8 under 60 m of ice
+    on the default grids). A fixed tau gives a theta that grows with dt
+    (0.04 at dt = 0.4 yr but 0.63 at dt = 10 yr for tau = 10 yr, which
+    flickers), so `max_fraction` caps it: for long steps the lag becomes
+    dt / max_fraction instead of tau.
+
+    Energy stays conserved, since the ice still receives exactly what the
+    rock gives up (see `bed_flux`), and steady states do not depend on tau or
+    the cap; continuity of temperature at the bed holds after the lag.
+    tau = 0: no relaxation (and no cap).
     """
     if tau_yr <= 0.0:
         return T_target
     theta = 1.0 - float(np.exp(-max(dt_yr, 0.0) / tau_yr))
+    theta = min(theta, float(max_fraction))
     return T_now + theta * (T_target - T_now)
 
 
