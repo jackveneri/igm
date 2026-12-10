@@ -123,6 +123,36 @@ def test_slope_terms_give_cartesian_laplacian() -> None:
     assert np.abs(plain / (2 * a * kappa) - 1).max() > 0.05
 
 
+def test_long_steps_stable_on_steep_peak() -> None:
+    """
+    Spin-up steps (500 yr) under a steep peak with thin top rock layers
+    (slope * dx / dz ~ 4). With the implicit (C) solve once per step instead
+    of in every sub-step, this grows by orders of magnitude within 20 steps.
+    """
+    n, dx = 41, 125.0
+    x = (np.arange(n) - n // 2) * dx
+    X, Y = np.meshgrid(x, x)
+    topg = 1000.0 + 1700.0 * np.exp(-(X**2 + Y**2) / (2 * 1500.0**2))
+    st = _state(topg, dx, Nz=41)
+    T_top = tf.constant(273.15 - 0.0065 * topg, tf.float32)
+    st.T_rock = T_top[None] + G / K * (st.topg[None] - st.z_rock)
+    cfg = _cfg()
+    cfg.processes.bedrock_thermal.max_substeps = 1000
+    T0 = st.T_rock.numpy()
+    for _ in range(20):
+        bt.step(cfg, st, T_top, 500.0 * SPY)
+    change = np.abs(st.T_rock.numpy() - T0).max()
+    assert np.isfinite(change) and change < 50.0, change
+
+
+def test_check_finite_stops_on_nan() -> None:
+    st = SimpleNamespace(t=tf.constant(12.0), T_rock=tf.constant([1.0, 2.0]))
+    bt.check_finite(st, "T_rock", "here")  # finite: passes
+    st.T_rock = tf.constant([1.0, np.nan])
+    with pytest.raises(FloatingPointError, match=r"state.T_rock at t = 12.00"):
+        bt.check_finite(st, "T_rock", "here")
+
+
 def test_zero_step_is_a_no_op() -> None:
     st = _state(np.zeros((4, 4)), 100.0)
     st.T_rock = tf.fill(st.z_rock.shape, 250.0)
@@ -130,31 +160,86 @@ def test_zero_step_is_a_no_op() -> None:
     assert np.isfinite(st.T_rock.numpy()).all()
 
 
-@pytest.mark.slow
-def test_igm_run_nunatak(tmp_path) -> None:
-    """Short coupled nunatak run: finite, and the rock top follows the ice base."""
+def test_relax_top_is_exponential() -> None:
+    """The rock top follows its target as 1 - exp(-dt / tau); tau = 0 at once."""
+    T_now, T_target = tf.constant([250.0, 270.0]), tf.constant([260.0, 260.0])
+    for dt, tau in [(1.0, 10.0), (10.0, 10.0), (0.08, 10.0), (1000.0, 10.0)]:
+        theta = 1.0 - np.exp(-dt / tau)
+        expected = T_now.numpy() + theta * (T_target.numpy() - T_now.numpy())
+        np.testing.assert_allclose(bt.relax_top(T_now, T_target, dt, tau), expected, rtol=1e-6)
+    np.testing.assert_array_equal(bt.relax_top(T_now, T_target, 5.0, 0.0), T_target)
+
+
+def _run_nunatak(run_dir, *overrides) -> dict:
+    """Short nunatak run (flat ice surface, fixed seed); all saved records."""
     cmd = [
         sys.executable, "-c",
         "import sys; from igm.igm_run import main; sys.argv[0] = 'igm_run'; main()",
         "+experiment=nunatak", *CPU_ONLY,
         "processes.iceflow.unified.nbit_init=50",
-        "processes.time.end=20.0", "processes.time.save=10.0",
+        "processes.time.save=10.0",
         "processes.bedrock_thermal.spinup_years=20000.0",
-        f"hydra.run.dir={tmp_path}",
+        f"hydra.run.dir={run_dir}", *overrides,
     ]
     proc = subprocess.run(cmd, cwd=HERE, capture_output=True, text=True, timeout=900)
     assert proc.returncode == 0, proc.stdout[-3000:] + proc.stderr[-3000:]
 
-    cfg = OmegaConf.load(tmp_path / ".hydra" / "config.yaml")
-    with Dataset(tmp_path / cfg.outputs.write_ncdf.output_file) as nc:
-        out = {v: np.asarray(nc.variables[v][-1]) for v in
-               ("T", "T_rock", "T_bed", "q_rock", "thk", "topg", "usurf")}
-    for v in ("T", "T_rock", "q_rock"):
+    cfg = OmegaConf.load(run_dir / ".hydra" / "config.yaml")
+    with Dataset(run_dir / cfg.outputs.write_ncdf.output_file) as nc:
+        out = {v: np.asarray(nc.variables[v][:]) for v in
+               ("time", "T", "T_rock", "T_bed", "q_rock", "thk", "usurf")}
+    for v in ("T", "T_rock", "T_bed", "q_rock"):
         assert np.isfinite(out[v]).all(), v
+    out["cfg"] = cfg
+    out["T_base"] = out["T"][:, 0]  # basal ice temperature (K), all records
+    out["ice"] = out["thk"][-1] > cfg.processes.iceflow.physics.thr_ice_thk
+    return out
 
-    ice = out["thk"] > 1.0
-    np.testing.assert_allclose(out["T_bed"][ice], out["T"][0][ice], atol=0.5)
+
+@pytest.mark.slow
+def test_igm_run_nunatak_continuity_without_lag(tmp_path) -> None:
+    """With coupling_time = 0 the rock top is the basal ice temperature."""
+    out = _run_nunatak(
+        tmp_path, "processes.time.end=20.0", "processes.bedrock_thermal.coupling_time=0.0"
+    )
+    ice = out["ice"]
+    np.testing.assert_allclose(out["T_bed"][-1][ice], out["T_base"][-1][ice], atol=1e-3)
+
     # Exposed summit takes the air temperature; rock warms with depth
-    c = out["thk"].shape[0] // 2
+    c = ice.shape[0] // 2
     assert not ice[c, c]
-    assert (np.diff(out["T_rock"][:, c, c]) < 0).all()
+    assert (np.diff(out["T_rock"][-1][:, c, c]) < 0).all()
+
+
+@pytest.mark.slow
+def test_igm_run_nunatak_lagged_coupling(tmp_path) -> None:
+    """
+    With the default coupling_time tau, the rock top lags the basal ice
+    temperature, so continuity holds only where the target stands still:
+
+    * ice-free rock: the air temperature, fixed, exactly;
+    * ice whose base is steady between the last two records, after >= 5 tau
+      (residual e^-5 < 1%): to 0.05 K;
+    * elsewhere the relaxed value is a weighted mean of past targets, so it
+      stays within the range the basal temperature went through.
+    """
+    out = _run_nunatak(tmp_path, "processes.time.end=50.0")
+    cfg, ice = out["cfg"], out["ice"]
+    tau = float(cfg.processes.bedrock_thermal.coupling_time)
+    assert tau > 0.0 and out["time"][-1] >= 5 * tau
+
+    c_in = cfg.inputs.nunatak
+    T_air = (c_in.T_sea_level - c_in.lapse_rate * out["usurf"][-1]
+             + cfg.processes.bedrock_thermal.surface_T_offset
+             + cfg.processes.enthalpy.thermal.T_pmp_ref)
+    np.testing.assert_allclose(out["T_bed"][-1][~ice], T_air[~ice], atol=1e-3)
+
+    T_base, T_bed = out["T_base"], out["T_bed"][-1]
+    rate = np.abs(T_base[-1] - T_base[-2]) / (out["time"][-1] - out["time"][-2])
+    steady = ice & (rate < 1e-3)  # K/yr
+    assert steady.sum() > 0.9 * ice.sum()  # the check covers most of the bed
+    np.testing.assert_allclose(T_bed[steady], T_base[-1][steady], atol=0.05)
+
+    moving = ice & ~steady
+    lo, hi = T_base.min(axis=0) - 0.1, T_base.max(axis=0) + 0.1
+    assert ((T_bed >= lo) & (T_bed <= hi))[moving].all()

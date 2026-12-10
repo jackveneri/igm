@@ -29,6 +29,10 @@ core:
   check_module_needs: False
 
 processes:
+  iceflow:
+    unified:
+      network:
+        seed: 0  # reproducible emulator: runs differ only by their switches
   subglacial_hydrology:
     mode: till_storage
   time:

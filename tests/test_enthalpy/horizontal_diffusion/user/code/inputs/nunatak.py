@@ -5,7 +5,9 @@
 
 """
 Synthetic nunatak: a Gaussian peak at the centre of a flat bed, poking out of
-an ice sheet whose surface is highest near the peak and slopes away from it.
+an ice sheet. Its surface is flat at `ice_surface` by default, so the ice is at
+rest (no driving stress); `surface_dome` > 0 raises it near the peak, so that
+it slopes away from it.
 Air temperature follows a lapse rate, so the exposed summit is the coldest.
 The ice starts from a conductive profile (surface to the geothermal
 gradient, capped at the melting point) instead of the default all-temperate

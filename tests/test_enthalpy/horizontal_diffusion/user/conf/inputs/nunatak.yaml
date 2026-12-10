@@ -5,7 +5,7 @@ nunatak:
   peak_height: 1700.0  # nunatak height above the flat bed (m)
   peak_width: 1500.0  # Gaussian width of the peak (m)
   ice_surface: 2200.0  # far-field ice surface elevation (m)
-  surface_dome: 200.0  # extra surface height near the peak (m)
+  surface_dome: 0.0  # extra surface height near the peak (m); 0: flat surface, ice at rest
   dome_width: 4000.0  # Gaussian width of the surface dome (m)
   T_sea_level: 0.0  # air temperature at 0 m (degC)
   lapse_rate: 0.0065  # degC m^-1

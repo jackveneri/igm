@@ -133,6 +133,21 @@ def _update_vertical(
         )
     finally:
         _K_scale = None
+    check_finite(state, "E", "enthalpy_hdiff")
+
+
+def check_finite(state, names: str, where: str) -> None:
+    """
+    Stop the run if a field holds NaN or Inf: a blown-up run otherwise keeps
+    going until the wall time, writing NaN.
+    """
+    for name in names.split():
+        field = getattr(state, name, None)  # absent: nothing to check
+        if field is not None and not bool(tf.reduce_all(tf.math.is_finite(field))):
+            t = float(state.t) if hasattr(state, "t") else float("nan")
+            raise FloatingPointError(
+                f"{where}: non-finite values in state.{name} at t = {t:.2f} yr"
+            )
 
 
 def _compute_diffusivity(*args, **kwargs) -> tf.Tensor:

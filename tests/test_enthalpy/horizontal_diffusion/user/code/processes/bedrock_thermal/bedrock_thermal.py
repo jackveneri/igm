@@ -30,7 +30,8 @@ H = topg - z_bot, the operator splits as in `enthalpy_hdiff`:
                   - d/dz(K S . grad T)                      (B) mixed vertical
                   + d/dz(K (1 + |S|^2) dT/dz)               (C) vertical
 
-(A) and (B) are explicit (sub-cycled), (C) is implicit (tridiagonal).
+(A) and (B) are explicit, (C) is implicit (tridiagonal), both in every
+sub-step (see `step`).
 `horizontal: False` drops (A) and (B) and the factor (1 + |S|^2): each
 column then conducts heat only vertically, as in a 1D bedrock model.
 
@@ -97,6 +98,7 @@ def update(cfg: DictConfig, state) -> None:
         float(cfg.processes.bedrock_thermal.coupling_time),
     )
     step(cfg, state, T_top, dt_yr * SPY)
+    check_finite(state, "T_rock q_rock E", "bedrock_thermal")
     _set_coupling(cfg, state)
 
 
@@ -156,8 +158,17 @@ def relax_top(T_now: tf.Tensor, T_target: tf.Tensor, dt_yr: float, tau_yr: float
 
 def step(cfg: DictConfig, state, T_top: tf.Tensor, dt_s: float) -> None:
     """
-    One time step dt_s (s): explicit (A)+(B), then implicit (C), then the
-    flux through the bed, `state.q_rock` (W m^-2).
+    One time step dt_s (s), in sub-steps that each do explicit (A)+(B), then
+    implicit (C); then the flux through the bed, `state.q_rock` (W m^-2), the
+    mean over the sub-steps.
+
+    The implicit (C) solve runs in every sub-step, not once at the end: (C)
+    holds the K |S|^2 d2T/dz2 part of the operator, which damps the growth
+    the explicit mixed terms (A)+(B) allow along the layers. With (C) once
+    per step, that growth compounds over the sub-steps while (C) damps only
+    algebraically, which blew up long steps (spin-up) on thin top layers.
+    Per sub-step, explicit growth stays below the implicit damping for any
+    sub-step that the explicit terms alone allow.
     """
     if dt_s <= 0.0:  # the time process can hand out a zero step
         return
@@ -167,15 +178,12 @@ def step(cfg: DictConfig, state, T_top: tf.Tensor, dt_s: float) -> None:
     horizontal = bool(cfg_r.horizontal)
     dx = state.dx
 
-    Sx_f, Sy_f, Sx, Sy = layer_slopes(state.z_rock, dx)
-    H = state.z_rock[-1] - state.z_rock[0]
-    T_top_old = state.T_rock[-1]
-    lateral_top = tf.zeros_like(T_top_old)  # time mean of (A)+(B) at the top
-    below_top = tf.concat(
-        [tf.ones_like(state.T_rock[:-1]), tf.zeros_like(state.T_rock[:1])], 0
-    )
-
     if horizontal:
+        Sx_f, Sy_f, Sx, Sy = layer_slopes(state.z_rock, dx)
+        H = state.z_rock[-1] - state.z_rock[0]
+        below_top = tf.concat(
+            [tf.ones_like(state.T_rock[:-1]), tf.zeros_like(state.T_rock[:1])], 0
+        )
         n_sub, r = stable_substeps(state.z_rock, Sx, Sy, float(dx), dt_s, kappa)
         if n_sub > cfg_r.max_substeps:
             warnings.warn(
@@ -183,24 +191,30 @@ def step(cfg: DictConfig, state, T_top: tf.Tensor, dt_s: float) -> None:
                 f"need {n_sub} sub-steps; capped at {cfg_r.max_substeps}."
             )
             n_sub = int(cfg_r.max_substeps)
-        dt_sub = tf.constant(dt_s / n_sub, dtype=state.T_rock.dtype)
-        for _ in range(n_sub):
+        factor = vertical_factor(Sx, Sy)
+    else:
+        n_sub = 1
+        factor = tf.ones_like(state.z_rock[1:])
+
+    dt_sub = tf.constant(dt_s / n_sub, dtype=state.T_rock.dtype)
+    q_bed = tf.zeros_like(state.T_rock[-1])
+    for _ in range(n_sub):
+        T_top_old = state.T_rock[-1]
+        lateral_top = tf.zeros_like(T_top_old)
+        if horizontal:
             tend = compute_horizontal_diffusion(
                 state.T_rock, state.z_rock, H, Sx_f, Sy_f, Sx, Sy, dx, kappa, dt_sub
             )
             state.T_rock = state.T_rock + dt_sub * tend * below_top
-            lateral_top = lateral_top + tend[-1] / n_sub
-        factor = vertical_factor(Sx, Sy)
-    else:
-        factor = tf.ones_like(state.z_rock[1:])
-
-    dt = tf.constant(dt_s, dtype=state.T_rock.dtype)
-    state.T_rock = solve_vertical(
-        state.T_rock, state.z_rock, kappa * factor, T_top, G / rho_c, dt
-    )
-    state.q_rock = bed_flux(
-        state.T_rock, state.z_rock, kappa * factor[-1], T_top_old, lateral_top, dt, rho_c
-    )
+            lateral_top = tend[-1]
+        state.T_rock = solve_vertical(
+            state.T_rock, state.z_rock, kappa * factor, T_top, G / rho_c, dt_sub
+        )
+        q_bed = q_bed + bed_flux(
+            state.T_rock, state.z_rock, kappa * factor[-1], T_top_old, lateral_top,
+            dt_sub, rho_c,
+        ) / n_sub
+    state.q_rock = q_bed
 
 
 def spinup(cfg: DictConfig, state, T_top: tf.Tensor) -> None:
@@ -212,6 +226,7 @@ def spinup(cfg: DictConfig, state, T_top: tf.Tensor) -> None:
     for i in range(n_max):
         T_old = state.T_rock
         step(cfg, state, T_top, dt_yr * SPY)
+        check_finite(state, "T_rock q_rock", f"bedrock_thermal spin-up, step {i + 1}")
         change = float(tf.reduce_max(tf.abs(state.T_rock - T_old))) / dt_yr
         if change < cfg_r.spinup_tol:
             break
@@ -220,6 +235,20 @@ def spinup(cfg: DictConfig, state, T_top: tf.Tensor) -> None:
             f"bedrock_thermal spin-up: {(i + 1) * dt_yr:.0f} years, "
             f"last change {change:.2e} K/yr"
         )
+
+
+def check_finite(state, names: str, where: str) -> None:
+    """
+    Stop the run if a field holds NaN or Inf: a blown-up run otherwise keeps
+    going until the wall time, writing NaN.
+    """
+    for name in names.split():
+        field = getattr(state, name, None)  # absent: nothing to check
+        if field is not None and not bool(tf.reduce_all(tf.math.is_finite(field))):
+            t = float(state.t) if hasattr(state, "t") else float("nan")
+            raise FloatingPointError(
+                f"{where}: non-finite values in state.{name} at t = {t:.2f} yr"
+            )
 
 
 def _set_coupling(cfg: DictConfig, state) -> None:
