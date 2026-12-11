@@ -83,6 +83,97 @@ def test_tilted_bed_keeps_exact_3d_steady_state() -> None:
             bt.step(_cfg(horizontal), st, T_top, 100.0 * SPY)
         err = np.abs(st.T_rock.numpy() - T_exact.numpy())[:, :, 1:-1].max()
         assert err < tol, (horizontal, err)
+        # Heat through the bed per unit horizontal area: G, as T is uniform
+        # at fixed z. The vertical part alone would be (1 + S^2) G; the mixed
+        # part (B) through the bed, -S^2 G, must be in q_bed too
+        q = st.q_rock.numpy()[:, 1:-1]
+        np.testing.assert_allclose(q, G, rtol=0.01, err_msg=str(horizontal))
+
+
+def test_bed_flux_is_what_the_rock_loses() -> None:
+    """
+    Energy budget of one step under a steep peak, from a state that is not
+    steady in 3D (1D profiles, air temperature with a lapse rate) and a jump
+    of the top temperature: what the rock loses, plus G through the bottom,
+    is the q_rock it hands to the ice and the air, summed over the domain.
+    """
+    n, dx = 31, 500.0
+    x = (np.arange(n) - n // 2) * dx
+    X, Y = np.meshgrid(x, x)
+    topg = 1000.0 + 1700.0 * np.exp(-(X**2 + Y**2) / (2 * 1500.0**2))
+    st = _state(topg, dx)
+    T_air = tf.constant(273.15 - 0.0065 * topg, tf.float32)
+    st.T_rock = T_air[None] + G / K * (st.topg[None] - st.z_rock)
+    T_top = T_air + 0.5  # the top half-cells store heat too
+    cfg = _cfg()
+
+    z = st.z_rock.numpy().astype(np.float64)
+    dz = np.diff(z, axis=0)
+    V = np.concatenate([0.5 * dz[:1], 0.5 * (dz[1:] + dz[:-1]), 0.5 * dz[-1:]])
+    rho_c = 2700.0 * 850.0
+    dt = 20.0 * SPY
+    T0 = st.T_rock.numpy().astype(np.float64)
+    bt.step(cfg, st, T_top, dt)
+    T1 = st.T_rock.numpy().astype(np.float64)
+    loss = rho_c * (V * (T0 - T1)).sum() / dt + G * n * n
+    np.testing.assert_allclose(st.q_rock.numpy().sum(), loss, rtol=1e-3)
+
+
+def _storage_drift(T_ref, n_steps=500, dt_yr=0.1):
+    """Heat (W m^-2) a held exact 1D steady state gains in float32 steps."""
+    n = 6
+    st = _state(np.zeros((n, n)), 250.0)
+    cfg = _cfg(horizontal=False)
+    if T_ref is not None:
+        cfg.processes.enthalpy = {"thermal": {"T_ref": T_ref}}
+    z = st.z_rock.numpy().astype(np.float64)
+    T_exact = 263.15 - G / K * z
+    st.T_rock = tf.constant(T_exact, tf.float32)
+    T_top = tf.constant(T_exact[-1], tf.float32)
+    for _ in range(n_steps):
+        bt.step(cfg, st, T_top, dt_yr * SPY)
+    dz = np.diff(z, axis=0)
+    V = np.concatenate([0.5 * dz[:1], 0.5 * (dz[1:] + dz[:-1]), 0.5 * dz[-1:]])
+    dT = st.T_rock_rel.numpy().astype(np.float64) - (T_exact - (223.15 if T_ref is None else T_ref))
+    return 2700.0 * 850.0 * (V * dT).sum(0).mean() / (n_steps * dt_yr * SPY)
+
+
+def test_rock_state_relative_to_T_ref_keeps_short_steps_exact() -> None:
+    """
+    Short float32 steps round the whole field every step: in kelvin (T_ref 0)
+    a held steady state loses heat, relative to the enthalpy T_ref it does not.
+    """
+    drift_ref = _storage_drift(None)  # T_ref = 223.15 K, IGM's default
+    drift_kelvin = _storage_drift(0.0)
+    assert abs(drift_ref) < 0.002 * G, drift_ref
+    assert abs(drift_kelvin) > 5 * abs(drift_ref), (drift_kelvin, drift_ref)
+
+
+def test_T_rock_set_from_outside_is_picked_up() -> None:
+    """Setting T_rock (K) resyncs the relative state the steps work on."""
+    st = _state(np.zeros((4, 4)), 100.0)
+    st.T_rock = tf.fill(st.z_rock.shape, 250.0)
+    bt.step(_cfg(), st, tf.fill((4, 4), 250.0), 1.0 * SPY)
+    np.testing.assert_allclose(st.T_rock_rel.numpy() + 223.15, st.T_rock.numpy(), atol=1e-4)
+    st.T_rock = tf.fill(st.z_rock.shape, 260.0)
+    bt.step(_cfg(), st, tf.fill((4, 4), 260.0), 1.0 * SPY)
+    assert np.abs(st.T_rock.numpy()[1:] - 260.0).max() < 0.1
+
+
+def test_rock_geometry_is_cached_per_grid() -> None:
+    """The fixed geometry is reused for the same z_rock, rebuilt for another."""
+    st_a = _state(np.tile(500.0 - 0.3 * np.arange(8) * 100.0, (8, 1)), 100.0)
+    st_b = _state(np.zeros((8, 8)), 100.0)
+    geo_a = bt.rock_geometry(st_a.z_rock, st_a.dx)
+    assert geo_a["slope_over_dz"] > 0
+    assert bt.rock_geometry(st_a.z_rock, st_a.dx)["Sx"] is geo_a["Sx"]  # reused
+    geo_b = bt.rock_geometry(st_b.z_rock, st_b.dx)
+    assert geo_b["slope_over_dz"] == 0.0 and geo_a["slope_over_dz"] > 0  # own copy
+    assert bt.rock_geometry(st_a.z_rock, st_a.dx)["Sx"] is not geo_a["Sx"]  # rebuilt
+    np.testing.assert_allclose(
+        bt.rock_geometry(st_a.z_rock, st_a.dx)["Sx"].numpy(),
+        bt.layer_slopes(st_a.z_rock, st_a.dx)[2].numpy(),
+    )
 
 
 def _vertical_operator(T, z, K_half):

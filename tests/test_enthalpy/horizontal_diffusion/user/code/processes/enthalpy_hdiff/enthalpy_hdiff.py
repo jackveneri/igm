@@ -39,10 +39,14 @@ two functions *where they are called* inside the built-in enthalpy solver,
   multiplies the vertical diffusivity by (1 + |S|^2) for term (C), during
   that vertical solve only;
 * `compute_bc` and `compute_basal_melt_rate` in the same module: the basal
-  heat flux q is imposed as a gradient, which with the scaled diffusivity
-  would let (1 + |S_b|^2) q into the ice. The gradient is divided by that
-  factor, and the ice-side flux of the melt balance multiplied by it, so the
-  ice receives exactly q (geothermal or `bedrock_thermal`, plus friction).
+  heat flux q (geothermal or `bedrock_thermal`, plus friction) is the whole
+  heat crossing the bed per unit horizontal area. Two of its parts reach the
+  ice on their own: the vertical part through the imposed gradient, and the
+  mixed part F_B = k S . grad E / c that term (B) carries from the base node
+  into the first ice layer (`state.basal_mixed_flux`). So the gradient is
+  set to (q - F_B) / (1 + |S_b|^2) (the scaled diffusivity multiplies it
+  back by 1 + |S_b|^2), and the melt balance uses q - F_B, with its ice-side
+  flux multiplied by 1 + |S_b|^2: the ice receives exactly q.
 
 `update` has nothing left to do, so the module's place in the process list
 does not matter. `finalize` restores the built-in functions.
@@ -77,7 +81,11 @@ _SOLVER = "igm.processes.enthalpy.solver.solver"
 _VERTICAL = "igm.processes.enthalpy.solver.vertical.vertical"
 
 _builtin = {}  # original functions, saved by `initialize`
-_K_scale: Optional[tf.Tensor] = None  # set only during the vertical solve
+# Set only during the vertical solve: the factor (1 + |S|^2), and the mixed
+# basal flux F_B (W m^-2) with its gradient equivalent (c / k) F_B
+_K_scale: Optional[tf.Tensor] = None
+_F_mixed: Optional[tf.Tensor] = None
+_dEdz_mixed: Optional[tf.Tensor] = None
 
 # ---------------------------------------------------------------------------
 # IGM module interface
@@ -124,15 +132,24 @@ def finalize(cfg: DictConfig, state) -> None:
 def _update_vertical(
     cfg, state, strain_heat, friction_heat, E_pmp, E_s, ocean, E_shelf
 ) -> None:
-    """Horizontal diffusion, then the built-in vertical solve with (1 + |S|^2)."""
-    global _K_scale
+    """
+    Horizontal diffusion, then the built-in vertical solve with (1 + |S|^2)
+    and the basal flux less the mixed part (B) already brought in.
+    """
+    global _K_scale, _F_mixed, _dEdz_mixed
     _K_scale = update_horizontal_diffusion(cfg, state, E_pmp)
+    F_mixed = getattr(state, "basal_mixed_flux", None)
+    if _K_scale is not None and F_mixed is not None:
+        # No basal heat flux under floating ice: none to split there
+        _F_mixed = tf.where(ocean, 0.0, F_mixed) if ocean is not None else F_mixed
+        cfg_thermal = cfg.processes.enthalpy.thermal
+        _dEdz_mixed = (cfg_thermal.c_ice / cfg_thermal.k_ice) * _F_mixed
     try:
         _builtin["update_vertical"](
             cfg, state, strain_heat, friction_heat, E_pmp, E_s, ocean, E_shelf
         )
     finally:
-        _K_scale = None
+        _K_scale = _F_mixed = _dEdz_mixed = None
     check_finite(state, "E", "enthalpy_hdiff")
 
 
@@ -157,14 +174,24 @@ def _compute_diffusivity(*args, **kwargs) -> tf.Tensor:
 
 
 def _compute_bc(E, E_pmp, E_s, h_water_till, dEdz_dry):
-    """Built-in basal BC; the Neumann gradient divided by (1 + |S_b|^2)."""
+    """
+    Built-in basal BC; the Neumann gradient for q - F_B (dEdz_dry is
+    -(c/k) q), divided by (1 + |S_b|^2).
+    """
+    if _dEdz_mixed is not None:
+        dEdz_dry = dEdz_dry + _dEdz_mixed
     if _K_scale is not None:
         dEdz_dry = dEdz_dry / _K_scale[0]
     return _builtin["compute_bc"](E, E_pmp, E_s, h_water_till, dEdz_dry)
 
 
 def _compute_basal_melt_rate(E, E_pmp, E_s, h_water_till, q_basal, k_ice, *args):
-    """Built-in melt balance; the ice-side flux with the scaled diffusivity."""
+    """
+    Built-in melt balance for q - F_B; the ice-side flux with the scaled
+    diffusivity.
+    """
+    if _F_mixed is not None:
+        q_basal = q_basal - _F_mixed
     if _K_scale is not None:
         k_ice = k_ice * _K_scale[0]
     return _builtin["compute_basal_melt_rate"](
@@ -189,7 +216,10 @@ def update_horizontal_diffusion(
     Integrates terms (A) and (B) explicitly, with as many sub-steps as
     needed for stability.
 
-    Updates state.E (J kg^-1).
+    Updates state.E (J kg^-1) and state.basal_mixed_flux (W m^-2), the heat
+    term (B) brings from the base node into the first ice layer, averaged
+    over the step (zero without slope correction): part of the basal heat
+    flux, which the hooked basal BC and melt balance take off.
 
     Returns:
         Factor (1 + |S|^2) for the implicit vertical diffusivity on layer
@@ -221,11 +251,15 @@ def update_horizontal_diffusion(
         n_sub = int(cfg_hd.max_substeps)
 
     dt_sub = tf.constant(dt_s / n_sub, dtype=state.E.dtype)
+    F_base = tf.zeros_like(state.thk)
     for _ in range(n_sub):
-        state.E = state.E + dt_sub * compute_horizontal_diffusion(
+        tend, F = compute_horizontal_diffusion(
             state.E, E_pmp, z, state.thk, Sx_f, Sy_f, Sx, Sy, ice,
-            dx, kappa, K_ratio, thr, slope_correction, dt_sub,
+            dx, kappa, K_ratio, thr, slope_correction, dt_sub, True,
         )
+        state.E = state.E + dt_sub * tend
+        F_base = F_base + F / n_sub
+    state.basal_mixed_flux = cfg_physics.ice_density * F_base
 
     if not slope_correction:
         return None
@@ -332,7 +366,8 @@ def compute_horizontal_diffusion(
     thr_ice_thk: float,
     slope_correction: bool,
     taper_dt: tf.Tensor,
-) -> tf.Tensor:
+    return_base_flux: bool = False,
+):
     """
     Explicit tendency of terms (A) and (B), in J kg^-1 s^-1.
 
@@ -345,10 +380,15 @@ def compute_horizontal_diffusion(
         thr_ice_thk: Ice thickness threshold (m).
         slope_correction: Include the slope terms (False: diffusion along layers).
         taper_dt: Sub-step (s) used to taper the explicit slope terms for stability.
+        return_base_flux: Also return the upward (B) flux through the first
+            ice layer interface.
 
     Returns:
         dE/dt (J kg^-1 s^-1), zero at the base and surface nodes (set by the
-        vertical boundary conditions) and in ice-free cells.
+        vertical boundary conditions) and in ice-free cells. With
+        `return_base_flux`, also -G at the first half level (J kg^-1 m s^-1;
+        times density: W m^-2), which the first inner node gains and the base
+        node, held by the BC, does not lose: heat from the bed.
     """
     mx, my = _ice_faces(ice, E.dtype)
     icef = tf.cast(ice, E.dtype)
@@ -399,6 +439,7 @@ def compute_horizontal_diffusion(
     # (A) (1/H) div(H K (grad E - S dE/dz))
     tend = (_div_x(Fx, dx) + _div_y(Fy, dx)) / H[None, ...]
 
+    F_base = tf.zeros_like(thk)
     if slope_correction:
         # (B) -d/dz(K S . grad E): G on nodes, averaged to half levels
         dEdx = _face_to_node_x(dEdx_f, mx)
@@ -410,12 +451,16 @@ def compute_horizontal_diffusion(
         tend = tend + tf.concat(
             [tf.zeros_like(E[:1]), dGdz, tf.zeros_like(E[:1])], axis=0
         )
+        F_base = -G_half[0] * icef
 
     # Base and surface nodes are set by the vertical solver's BCs
     inner = tf.concat(
         [tf.zeros_like(E[:1]), tf.ones_like(E[1:-1]), tf.zeros_like(E[:1])], axis=0
     )
-    return tend * inner * icef[None, ...]
+    tend = tend * inner * icef[None, ...]
+    if return_base_flux:
+        return tend, F_base
+    return tend
 
 
 def stable_substeps(

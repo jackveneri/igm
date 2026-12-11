@@ -138,6 +138,153 @@ def test_slope_terms_on_tilted_slab() -> None:
     )
 
 
+def test_base_mixed_flux_on_tilted_slab() -> None:
+    """
+    E varying along x only, on a tilted slab: term (B) carries
+    -K S . grad E up through the first layer interface. That heat enters the
+    first inner node and is not taken from the base node (held by the BC),
+    so it is part of the basal heat flux.
+    """
+    nz, ny, nx, dx, S, a = 6, 5, 12, 100.0, 0.3, 2.0
+    x = np.arange(nx) * dx
+    thk = np.full((ny, nx), 400.0)
+    usurf = np.tile(3000.0 - S * x, (ny, 1))
+    geom = _geometry(nz, ny, nx, dx, thk, usurf)
+    E = tf.constant(np.broadcast_to(E_COLD + a * x, (nz, ny, nx)), dtype)
+    z, Sx_f, Sy_f, Sx, Sy, ice = geom
+    args = (E, tf.fill(E.shape, 1.0e9), z, tf.constant(thk, dtype), Sx_f, Sy_f,
+            Sx, Sy, ice, tf.constant(dx), KAPPA, 0.1, THR)
+    tend, F = compute_horizontal_diffusion(*args, True, tf.constant(1.0), True)
+    # Layer slope -S, dE/dx = a: upward (B) flux K (-S) a
+    np.testing.assert_allclose(F.numpy()[:, 1:-1], -KAPPA * S * a, rtol=1e-4)
+    np.testing.assert_array_equal(
+        tend.numpy(), compute_horizontal_diffusion(*args, True, tf.constant(1.0)).numpy()
+    )
+    _, F0 = compute_horizontal_diffusion(*args, False, tf.constant(1.0), True)
+    assert np.abs(F0.numpy()).max() == 0.0
+
+
+def test_basal_bc_takes_off_mixed_flux(monkeypatch) -> None:
+    """
+    The ice receives exactly q: the imposed gradient is for q - F_B, divided
+    by (1 + |S_b|^2), and the melt balance uses q - F_B; nothing under ocean.
+    """
+    cfg = _cfg()
+    hdiff.initialize(cfg, None)
+    try:
+        factor = tf.fill((3, 2, 2), 1.5)
+        F_B = tf.constant([[0.01, -0.02], [0.03, 0.0]])
+        ocean = tf.constant([[False, False], [False, True]])
+
+        def fake_update(c, s, E_pmp):
+            s.basal_mixed_flux = F_B
+            return factor
+
+        monkeypatch.setattr(hdiff, "update_horizontal_diffusion", fake_update)
+        seen = {}
+        monkeypatch.setitem(
+            hdiff._builtin, "compute_bc",
+            lambda E, E_pmp, E_s, h, dEdz: seen.setdefault("dEdz", dEdz),
+        )
+        monkeypatch.setitem(
+            hdiff._builtin, "compute_basal_melt_rate",
+            lambda E, E_pmp, E_s, h, q, k, *a: seen.setdefault("q", (q, k)),
+        )
+        vertical = importlib.import_module(hdiff._VERTICAL)
+        q = tf.fill((2, 2), 0.065)
+        c_over_k = 2009.0 / 2.1
+
+        def fake_vertical(cfg, state, *args):
+            vertical.compute_bc(None, None, None, None, -c_over_k * q)
+            vertical.compute_basal_melt_rate(None, None, None, None, q, 2.1)
+
+        monkeypatch.setitem(hdiff._builtin, "update_vertical", fake_vertical)
+        hdiff._update_vertical(cfg, SimpleNamespace(), None, None, None, None, ocean, None)
+
+        F_eff = np.where(ocean.numpy(), 0.0, F_B.numpy())
+        np.testing.assert_allclose(
+            seen["dEdz"].numpy(), -c_over_k * (0.065 - F_eff) / 1.5, rtol=1e-5
+        )
+        q_seen, k_seen = seen["q"]
+        np.testing.assert_allclose(q_seen.numpy(), 0.065 - F_eff, rtol=1e-5)
+        np.testing.assert_allclose(k_seen.numpy(), 2.1 * 1.5, rtol=1e-6)
+        assert hdiff._F_mixed is None and hdiff._dEdz_mixed is None
+    finally:
+        monkeypatch.undo()
+        hdiff.finalize(cfg, None)
+
+
+@pytest.mark.parametrize("wet", [False, True])
+def test_ice_receives_exactly_q_through_builtin_solve(wet) -> None:
+    """
+    Column energy budget through the real built-in vertical solve, hooked:
+    on a tilted slab with enthalpy varying along the layers (so term (B)
+    brings part of the basal heat in), the ice gains q dt in total, through
+    the Neumann gradient (dry, cold base) or as conduction plus melt
+    (wet base held at pmp), less what leaves through the surface.
+    """
+    from igm.processes.iceflow.vertical.utils import compute_zetas
+
+    rho, c, k, L = 910.0, 2009.0, 2.1, 3.34e5
+    nz, ny, nx, dx, S, dt_yr, q = 11, 5, 24, 100.0, 0.3, 10.0, 0.065
+    cfg = OmegaConf.create({"processes": {
+        "enthalpy_hdiff": {"slope_correction": True, "max_substeps": 200},
+        "enthalpy": {
+            "thermal": {"k_ice": k, "c_ice": c, "K_ratio": 0.1, "L_ice": L,
+                        "T_ref": 223.15, "T_min": 200.0},
+            "solver": {"correct_w_for_melt": True, "override_basal_at_pmp": False,
+                       "allow_basal_refreezing": True},
+        },
+        "iceflow": {"physics": {"ice_density": rho, "thr_ice_thk": THR}},
+    }})
+    zeta, _, dzeta = compute_zetas(nz, 0.25)
+    x = np.arange(nx) * dx
+    thk = np.full((ny, nx), 400.0, np.float32)
+    usurf = np.tile(3000.0 - S * x, (ny, 1)).astype(np.float32)
+    E_pmp_v = c * 50.0
+    # Cold ice, enthalpy varying along x below the two top nodes
+    f = np.clip(1.0 - zeta.numpy() / zeta.numpy()[nz - 3], 0.0, 1.0)
+    E = E_pmp_v - 2.0e4 + 10.0 * (x - x.mean())[None, None, :] * f[:, None, None]
+    E = np.broadcast_to(E, (nz, ny, nx)).copy()
+    h = np.zeros((ny, nx), np.float32)
+    if wet:
+        E[0], h[:] = E_pmp_v, 1.0
+    st = SimpleNamespace(
+        E=tf.constant(E, dtype), thk=tf.constant(thk), usurf=tf.constant(usurf),
+        dx=tf.constant(dx), dt=tf.constant(dt_yr),
+        U=tf.zeros((nz, ny, nx)), W=tf.zeros((nz, ny, nx)),
+        basal_melt_rate=tf.zeros((ny, nx)), basal_heat_flux=tf.fill((ny, nx), q),
+        h_water_till=tf.constant(h),
+        iceflow=SimpleNamespace(discr_v=SimpleNamespace(enthalpy=SimpleNamespace(
+            zeta=zeta, dzeta=dzeta[:, None, None], V_U_to_E=tf.eye(nz)))),
+    )
+    E0 = E.astype(np.float64)
+    solver = importlib.import_module(hdiff._SOLVER)
+    hdiff.initialize(cfg, None)
+    try:
+        solver.update_vertical(
+            cfg, st, tf.zeros((nz, ny, nx)), tf.zeros((ny, nx)),
+            tf.fill((nz, ny, nx), E_pmp_v), st.E[-1], tf.zeros((ny, nx), tf.bool),
+            tf.zeros((ny, nx)),
+        )
+    finally:
+        hdiff.finalize(cfg, None)
+    E1 = st.E.numpy().astype(np.float64)
+    F_B = st.basal_mixed_flux.numpy()
+    assert np.abs(F_B).max() > 0.02 * q  # (B) carries a real part of q
+
+    dz = dzeta.numpy()[:, None, None] * thk[None].astype(np.float64)
+    gain = rho * (0.5 * (dz[:-1] + dz[1:]) * (E1[1:-1] - E0[1:-1])).sum(axis=0)
+    # Out through the (cold) top interface, with its (1 + S^2) factor
+    top = rho * k / (rho * c) * (1 + S * S) * (E1[-2] - E1[-1]) / dz[-1]
+    melt = st.basal_melt_rate.numpy() / SPY * rho * L  # E[0] at pmp: omega = 0
+    dt = dt_yr * SPY
+    residual = (gain + dt * (top + melt) - dt * q).sum() / (dt * q * ny * nx)
+    assert abs(residual) < 1e-3, residual
+    if wet:
+        assert np.abs(melt).max() > 0.0
+
+
 def _cfg():
     return OmegaConf.create(
         {
