@@ -1,0 +1,46 @@
+# @package _global_
+
+# Stage 1: grow the LGM ice cap from an ice-free start under the climate of
+# t = -20 ka held constant, until geometry and ice temperature settle. The
+# rock is spun up at initialisation under the ice-free surface.
+
+defaults:
+  - /experiment@_global_: deglac_common
+  - /user/conf/inputs@inputs: nunatak
+  - /user/conf/processes@processes: [enthalpy_hdiff, bedrock_thermal]
+  - /user/conf/forcing@processes.climate.station: epica_constant
+  - override /inputs:
+    - nunatak
+  - override /processes:
+    - climate
+    - smb
+    - subglacial_hydrology  # N from the last step's basal melt, before iceflow
+    - iceflow
+    - time  # before the processes that use dt (as in IGM examples)
+    - thk
+    - enthalpy
+    - enthalpy_hdiff
+    - arrhenius   # E -> softness used by iceflow (after enthalpy and hdiff)
+    - bedrock_thermal  # after enthalpy: reads the new basal ice temperature
+  - override /outputs:
+    - write_ncdf
+
+# Geometry (the restarted stages read it from the file they load)
+inputs:
+  nunatak:
+    n: 161
+    L: 40000.0  # room for the LGM margin to stay inside the domain
+    bed_slope_y: 0.05  # valley floor rising towards +y (the valley head)
+    wall_height: 1000.0  # side walls along the x edges: the valley sides
+    wall_width: 3000.0  # steepest wall slope ~0.52
+    peak_width: 1000.0  # steep Gaussian nunatak: flanks up to slope ~1.0 (45 deg)
+    peak_exponent: 2.0
+    bare_peak_above: null  # no mask: only flow shapes the summit ice (a ~20 m cap stays)
+    ice_surface: 0.0  # below the bed: start ice-free
+    lapse_rate: 0.0065
+
+processes:
+  time:
+    start: -27000.0
+    end: -22000.0
+    save: 500.0

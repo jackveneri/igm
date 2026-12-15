@@ -1,0 +1,38 @@
+# @package _global_
+
+# Stage 3: restart from the end of deglac_equilibrate and force the
+# deglaciation, -20 ka to 0 BP, with the scaled EPICA anomaly.
+
+defaults:
+  - /experiment@_global_: deglac_common
+  - /user/conf/processes@processes: [enthalpy_hdiff, bedrock_thermal]
+  - /user/conf/forcing@processes.climate.station: epica
+  - /user/conf/inputs@inputs: restart_fields
+  - override /inputs:
+    - load_ncdf
+    - restart_fields  # loaded 3D fields as tensors, as enthalpy needs
+  - override /processes:
+    - climate
+    - smb
+    - subglacial_hydrology  # N from the last step's basal melt, before iceflow
+    - iceflow
+    - time  # before the processes that use dt (as in IGM examples)
+    - thk
+    - enthalpy
+    - enthalpy_hdiff
+    - arrhenius   # E -> softness used by iceflow (after enthalpy and hdiff)
+    - bedrock_thermal  # after enthalpy: reads the new basal ice temperature
+  - override /outputs:
+    - write_ncdf
+
+inputs:
+  load_ncdf:
+    input_file: ???  # results.nc of deglac_equilibrate
+
+processes:
+  time:
+    start: -20000.0
+    end: 0.0
+    save: 500.0
+  bedrock_thermal:
+    spinup: False  # keep the restarted rock state

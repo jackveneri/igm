@@ -1,0 +1,68 @@
+# @package _global_
+
+# Shared parameters of the deglaciation experiments (deglac_spinup,
+# deglac_equilibrate, deglac_forced): a valley glacier (floor sloping 5 % in
+# y, side walls along x) with a Gaussian peak in its middle, growing and
+# retreating under a scaled EPICA Dome C temperature anomaly (see
+# user/code/forcing/make_forcing.py).
+# Climate: IGM's station climate (lapse rate, seasonal cycle, offsets in
+# time, feedback of the surface elevation) and accumulation + PDD SMB.
+# Rock: 3D conduction (bedrock_thermal, horizontal: True) in every stage.
+# Switch off horizontal diffusion in the ice with ~processes.enthalpy_hdiff.
+
+# Parameters only: IGM reads the order of the inputs, processes and outputs
+# from the experiment file it runs, so each stage file lists them itself.
+
+hydra:
+  run:
+    dir: outputs
+
+core:
+  # The built-in enthalpy metadata lists W, created by iceflow's first update
+  check_module_needs: False
+
+processes:
+  climate:
+    method: station
+    station:
+      adiabatic_lapse_rate: 0.0065  # as the input's lapse rate
+      zero_degree_isotherm: 2500.0  # present day; LGM ELA ~1100 m: colder ice than 2700 m
+      export_climate_ref: False
+  smb:
+    method: accpdd
+  iceflow:
+    physics:
+      sliding:
+        # Bed thermal state -> sliding: basal melt fills the till
+        # (subglacial_hydrology till_storage), till water sets the effective
+        # pressure N (Tulaczyk 2000) and the yield stress is N tan(phi).
+        # A frozen bed drains its till, N -> overburden and the bed sticks.
+        law: mohr_coulomb
+    unified:
+      inputs: [thk, usurf, arrhenius, effective_pressure, dX]
+      network:
+        seed: 0  # reproducible emulator: runs differ only by their switches
+  subglacial_hydrology:
+    mode: till_storage
+  time:
+    step_max: 1.0
+  thk:
+    boundary:  # ridge crests (x edges) and valley head (high y) are ice divides
+      left: symmetric
+      right: symmetric
+      top: zero  # valley mouth (low y), below the terminus
+      bottom: symmetric
+  enthalpy:
+    numerics:
+      Nz: 11
+  enthalpy_hdiff:
+    max_substeps: 50
+  bedrock_thermal:
+    horizontal: True
+
+outputs:
+  write_ncdf:
+    output_file: results.nc
+    vars_to_save: [thk, topg, usurf, smb, velbar_mag, E, T, T_rock,
+                   z_rock, T_bed, q_rock, basal_melt_rate, h_water_till,
+                   effective_pressure, icemask]

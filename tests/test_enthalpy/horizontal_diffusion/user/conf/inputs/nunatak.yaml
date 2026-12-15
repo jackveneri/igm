@@ -2,8 +2,13 @@ nunatak:
   n: 61  # grid points per side
   L: 15000.0  # domain size (m)
   bed_base: 1000.0  # flat bed elevation (m)
+  bed_slope_y: 0.0  # bed slope in y (m/m), rising towards +y, level at the centre
+  wall_height: 0.0  # side walls along the x edges (m); 0: none
+  wall_width: 3000.0  # width of each wall (m); steepest slope pi height / (2 width)
+  bare_peak_above: null  # no accumulation where the peak rises more than this (m) over the floor; null: none
   peak_height: 1700.0  # nunatak height above the flat bed (m)
   peak_width: 1500.0  # Gaussian width of the peak (m)
+  peak_exponent: 2.0  # peak shape exp(-(r/width)^p / 2): 2 Gaussian (rounded top), 1 pointed
   ice_surface: 2200.0  # far-field ice surface elevation (m)
   surface_dome: 0.0  # extra surface height near the peak (m); 0: flat surface, ice at rest
   dome_width: 4000.0  # Gaussian width of the surface dome (m)

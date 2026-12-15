@@ -36,6 +36,11 @@ sub-step (see `step`).
 `horizontal: False` drops (A) and (B) and the factor (1 + |S|^2): each
 column then conducts heat only vertically, as in a 1D bedrock model.
 
+Restart: if the state already holds a `T_rock` on the rock grid (loaded
+with `load_ncdf` from a run on the same bed), it is kept instead of the
+linear initial profile, and so is a saved `q_rock`; `spinup` then starts
+from it.
+
 Order: list it after `enthalpy`. Each update reads the ice temperature the
 enthalpy update has just produced, advances the rock, and sets the flux the
 ice uses in the next step (explicit coupling, lagged by one step).
@@ -84,19 +89,40 @@ def initialize(cfg: DictConfig, state) -> None:
     z_bot = float(tf.reduce_min(state.topg)) - float(cfg_r.depth)
     state.z_rock = rock_elevation(zeta, state.topg, z_bot)
 
-    # Exact 1D steady state for each column: linear, gradient G / k
     k, _, G = _properties(cfg_r)
     T_top = top_temperature(cfg, state)
     T_ref = _T_ref(cfg)
-    _set_rock_temperature(
-        state, (T_top - T_ref)[None] + (G / k) * (state.topg[None] - state.z_rock), T_ref
-    )
-    state.q_rock = G * tf.ones_like(T_top)
+    if _restarting(state):
+        # Restart: keep the loaded rock temperature (and flux, if saved)
+        _set_rock_temperature(
+            state, tf.convert_to_tensor(state.T_rock, tf.float32) - T_ref, T_ref
+        )
+        if not _matches(state, "q_rock", state.topg.shape):
+            state.q_rock = G * tf.ones_like(T_top)
+        else:
+            state.q_rock = tf.convert_to_tensor(state.q_rock, tf.float32)
+    else:
+        # Exact 1D steady state for each column: linear, gradient G / k
+        _set_rock_temperature(
+            state,
+            (T_top - T_ref)[None] + (G / k) * (state.topg[None] - state.z_rock),
+            T_ref,
+        )
+        state.q_rock = G * tf.ones_like(T_top)
 
     if cfg_r.spinup:
         spinup(cfg, state, T_top)
 
     _set_coupling(cfg, state)
+
+
+def _matches(state, name: str, shape) -> bool:
+    return hasattr(state, name) and tuple(getattr(state, name).shape) == tuple(shape)
+
+
+def _restarting(state) -> bool:
+    """A T_rock on the rock grid is already in the state, e.g. from load_ncdf."""
+    return _matches(state, "T_rock", state.z_rock.shape)
 
 
 def update(cfg: DictConfig, state) -> None:
