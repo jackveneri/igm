@@ -28,12 +28,19 @@ defaults:
 # Geometry (the restarted stages read it from the file they load)
 inputs:
   nunatak:
-    n: 161
-    L: 40000.0  # room for the LGM margin to stay inside the domain
-    bed_slope_y: 0.05  # valley floor rising towards +y (the valley head)
+    n: 161  # 250 m spacing
+    L: 40000.0  # valley width (x)
+    Ly: 80000.0  # valley length (y): the LGM margin ~55 km below the nunatak
+    peak_y: 55000.0  # so the ice there is thick (~800 m), ice-sheet-like
+    bed_slope_y: 0.0025  # near-flat lower valley: a steeper floor caps the
+                         # thickness at ~tau_b / (rho g slope), ~370 m at 2 %
+    slope_break_y: 65000.0  # steeper upper valley above y = 65 km: a high
+    bed_slope_y_upper: 0.15  # accumulation basin (head ~3300 m), so ice outlasts
+    slope_break_width: 2000.0  # the late glacial (Holocene ELA ~2800 m)
     wall_height: 1000.0  # side walls along the x edges: the valley sides
     wall_width: 3000.0  # steepest wall slope ~0.52
-    peak_width: 1000.0  # steep Gaussian nunatak: flanks up to slope ~1.0 (45 deg)
+    peak_height: 1000.0  # summit ~2000 m: only the tip clears the LGM ice
+    peak_width: 1000.0  # Gaussian nunatak: flanks up to slope ~0.6 (31 deg)
     peak_exponent: 2.0
     bare_peak_above: null  # no mask: only flow shapes the summit ice (a ~20 m cap stays)
     ice_surface: 0.0  # below the bed: start ice-free
@@ -41,6 +48,6 @@ inputs:
 
 processes:
   time:
-    start: -27000.0
+    start: -32000.0  # 10 kyr: the ~800 m thick LGM ice needs a few kyr to build up
     end: -22000.0
     save: 500.0

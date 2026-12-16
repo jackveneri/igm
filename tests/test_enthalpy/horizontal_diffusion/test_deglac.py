@@ -48,6 +48,39 @@ def test_bed_slope_is_uniform_in_y() -> None:
     assert float(st.thk.numpy().max()) == 0.0  # ice-free start
 
 
+def test_upper_valley_slope_break() -> None:
+    """Steeper upper valley: slope 5 % far below the break, 12 % far above."""
+    cfg = _nunatak_cfg(n=161, L=40000.0, bed_slope_y=0.05, slope_break_y=25000.0,
+                       bed_slope_y_upper=0.12, slope_break_width=1000.0,
+                       peak_height=0.0, ice_surface=0.0)
+    st = SimpleNamespace()
+    nunatak.run(cfg, st)
+    topg, y = st.topg.numpy()[:, 0], st.y.numpy()
+    slope = np.diff(topg) / np.diff(y)
+    ym = 0.5 * (y[1:] + y[:-1])
+    np.testing.assert_allclose(slope[ym < 18000.0], 0.05, atol=1e-3)
+    np.testing.assert_allclose(slope[ym > 32000.0], 0.12, atol=1e-3)
+    assert np.all(np.diff(slope) > -1e-4)  # smooth, monotonic (to float32 rounding)
+    np.testing.assert_allclose(topg[y < 18000.0], 1000.0 + 0.05 * (y[y < 18000.0] - 20000.0), atol=0.1)
+
+
+def test_long_domain_and_peak_position() -> None:
+    """Ly makes the domain rectangular (same spacing); the peak sits at peak_y,
+    where the sloping floor equals bed_base."""
+    cfg = _nunatak_cfg(n=81, L=40000.0, Ly=80000.0, peak_y=55000.0,
+                       bed_slope_y=0.01, peak_height=1000.0, peak_width=1000.0)
+    st = SimpleNamespace()
+    nunatak.run(cfg, st)
+    x, y, topg = st.x.numpy(), st.y.numpy(), st.topg.numpy()
+    assert topg.shape == (161, 81)
+    np.testing.assert_allclose(y[-1], 80000.0)
+    np.testing.assert_allclose(np.diff(y), x[1] - x[0], rtol=1e-6)
+    i, j = np.unravel_index(np.argmax(topg), topg.shape)
+    assert (y[i], x[j]) == (55000.0, 20000.0)
+    np.testing.assert_allclose(topg[i, j], 2000.0, atol=1e-2)
+    np.testing.assert_allclose(topg[y < 40000.0, j], 1000.0 + 0.01 * (y[y < 40000.0] - 55000.0), atol=0.1)
+
+
 def test_valley_walls() -> None:
     """Raised-cosine walls: full height and flat at the x edges, none inside."""
     cfg = _nunatak_cfg(n=81, L=40000.0, peak_height=0.0, wall_height=1000.0, wall_width=3000.0)
